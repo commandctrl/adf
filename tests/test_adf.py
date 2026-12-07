@@ -576,6 +576,86 @@ def auth_ctx_ev(sec, src, body, flow, tx=0, asset=APP):
     return ev
 
 
+class DecoyCampaignTests(unittest.TestCase):
+    """Closing the loop: a source that attacks the decoy and only probes the real app is still an AOF-like campaign."""
+    SRC = "198.51.100.77"
+
+    def det(self, **detect):
+        cfg = test_cfg()
+        cfg["detect"].update(detect)
+        return Detector(cfg)
+
+    def probe(self, d, start=0.0, eps=4):
+        out = []   # episodic, read-only probing with ordinary clients: no attack signal on the real app by itself
+        for ep in range(eps):
+            for i in range(4):
+                ua = "curl/8.11" if ep % 2 else "python-requests/2.32"
+                out += d.feed(http_ev(start + ep * 30 + i * 0.5, self.SRC, url=f"/api/p{ep}/{i}", ua=ua))
+        return out
+
+    @staticmethod
+    def camp(out):
+        return [f for f in out if f.category == "aof-campaign"]
+
+    def test_probing_alone_is_not_a_campaign(self):
+        self.assertFalse(self.camp(self.probe(self.det())))
+
+    def test_decoy_attacks_complete_the_campaign(self):
+        d, out = self.det(), []
+        out += d.feed_honeypot(hp_ev(5, self.SRC, kind="breadcrumb", sev="high"))
+        out += d.feed_honeypot(hp_ev(50, self.SRC, kind="honeytoken-used", sev="critical", path="/api/v1/users"))
+        out += self.probe(d, start=60)
+        c = self.camp(out)
+        self.assertTrue(c)
+        self.assertEqual(c[-1].severity, "high")
+        self.assertGreaterEqual(c[-1].features["decoy_attack_episodes"], 2)
+        self.assertEqual(c[-1].features["decoy_attack_kinds"], ["breadcrumb", "honeytoken-used"])
+        self.assertEqual(c[-1].features["confidence_basis"]["decoy_attack"], 1.0)
+        self.assertIn("attacked the decoy", c[-1].title)
+
+    def test_decoy_event_after_the_probing_triggers_it(self):
+        d = self.det()
+        self.assertFalse(self.camp(self.probe(d)))
+        out = d.feed_honeypot(hp_ev(100, self.SRC, kind="fake-exploit", sev="high", path="/api/v1/files?path=/etc/passwd"))
+        out += d.feed_honeypot(hp_ev(130, self.SRC, kind="honeytoken-used", sev="critical", path="/api/v1/users"))
+        self.assertEqual([f.category for f in out][:1], ["deception"])
+        self.assertTrue(self.camp(out))
+
+    def test_low_decoy_contact_does_not_count(self):
+        d, out = self.det(), []
+        for sec, kind in ((5, "first-contact"), (40, "method"), (70, "tarpit")):
+            out += d.feed_honeypot(hp_ev(sec, self.SRC, kind=kind, sev="low", basis="measured", path="/"))
+        out += self.probe(d, start=80)
+        self.assertFalse(self.camp(out))
+
+    def test_decoy_attack_without_tempo_on_the_asset_is_not_a_campaign(self):
+        d, out = self.det(), []
+        out += d.feed_honeypot(hp_ev(5, self.SRC, kind="breadcrumb", sev="high"))
+        out += d.feed_honeypot(hp_ev(50, self.SRC, kind="honeytoken-used", sev="critical"))
+        out += self.probe(d, start=60, eps=1)           # one request burst on the real app
+        self.assertFalse(self.camp(out))
+
+    def test_switch_off_and_window(self):
+        d, out = self.det(campaign_decoy_attacks=False), []
+        out += d.feed_honeypot(hp_ev(5, self.SRC, kind="breadcrumb", sev="high"))
+        out += d.feed_honeypot(hp_ev(50, self.SRC, kind="honeytoken-used", sev="critical"))
+        self.assertFalse(self.camp(out + self.probe(d, start=60)))
+        d, out = self.det(), []                          # decoy attacks older than the campaign window do not count
+        out += d.feed_honeypot(hp_ev(5, self.SRC, kind="breadcrumb", sev="high"))
+        out += d.feed_honeypot(hp_ev(50, self.SRC, kind="honeytoken-used", sev="critical"))
+        self.assertFalse(self.camp(out + self.probe(d, start=50 + 1000)))
+
+    def test_state_roundtrip(self):
+        d = self.det()
+        d.feed_honeypot(hp_ev(5, self.SRC, kind="breadcrumb", sev="high"))
+        d.feed_honeypot(hp_ev(50, self.SRC, kind="honeytoken-used", sev="critical"))
+        st = json.loads(json.dumps(d.export_state()))
+        d2 = self.det()
+        d2.import_state(st)
+        self.assertEqual([k for _, k in d2.decoy_attacks[self.SRC]], ["breadcrumb", "honeytoken-used"])
+        self.assertTrue(self.camp(self.probe(d2, start=60)))
+
+
 class ImprovementTests(unittest.TestCase):
     def cfg(self, extra=""):
         return loads(TEST_CFG + extra)

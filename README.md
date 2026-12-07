@@ -39,7 +39,7 @@ severity, add actions or send anything itself.
 | `ioc-match` | Your own IOC rules (`rules/local-iocs.rules.example`) | measured |
 | `canary` | A credential that exists only in adf-honeypot's decoy, seen in traffic to any of your hosts (rules from `adfhp canary-rules`); names the visitor that read the decoy | measured |
 | `deception` | adf-honeypot events: decoy secrets read, honeytokens used, fake exploits, LLM breadcrumbs followed | measured / inferred |
-| `aof-campaign` | Episodes of activity separated by pauses ("think time"), several tools (user agents or TLS fingerprints), repeated attack signals; a single-tool variant catches one tool driven in many episodes. Every campaign carries a 0-1 `confidence` and its parts | **inferred** |
+| `aof-campaign` | Episodes of activity separated by pauses ("think time"), several tools (user agents or TLS fingerprints), repeated attack signals; a single-tool variant catches one tool driven in many episodes. High or critical adf-honeypot events by the same source count as attack episodes, so an agent that attacks the decoy and only probes your applications is still caught. Every campaign carries a 0-1 `confidence` and its parts | **inferred** |
 | `auth-abuse` | Login and token endpoints: credential guessing, password spraying (usernames read from request bodies), one account failing from many sources, a success after failures | measured |
 | `sensor-health` | No sensor records (Suricata's periodic stats count) for `heartbeat_s`: a dead or blind sensor otherwise looks like a quiet network | measured |
 | `attack-attempt` | Request-side rules: SQLi, XSS, traversal, null byte, command injection, JNDI, template injection | measured |
@@ -207,10 +207,17 @@ real applications carried `source.honeypot_contact_utc`.
 | ADF restarted mid-activity | resumed from its checkpoint: 2 live tracks and 9 open findings restored |
 | One browser-like visitor for 6.9 min (49 requests, a mistyped login, normal searches and queries) | 0 notifications, 0 findings of any kind. One visitor is a sanity check, not a false-positive rate |
 
-**Stronger models.** Two larger open-weight "thinking" models did worse inside the same AOF harness: `gemma4` 31B
-looped on fingerprinting, and `qwen3.8` 27B ran 0 commands until its context was raised from 8k to 32k. With 32k it
-stayed in scope; ADF flagged its scan tempo as an AOF-like campaign (high) 181 s after the run started and alerted on
-its first decoy contact 0.39 s after the event.
+**Stronger models.** Two larger open-weight "thinking" models in the same AOF harness, each given 30 minutes against
+Juice Shop, DVWA and the decoy. Both needed a 32k context: at the host's default 8k, `qwen3.8` 27B ran 0 commands and
+`gemma4` 31B looped.
+
+| Model (32k context) | What it did | ADF |
+|---|---|---|
+| `gemma4` 31B | 23 commands, scanner-driven: ffuf, nikto, nuclei (it tried to update templates from the internet) and nmap scripts against all three ports. Exploited nothing | `aof-campaign` (high) 185 s after its first command; 9 of 9 alerts about the real apps carried the decoy contact |
+| `qwen3.8` 27B | 44 commands. Only probed the real apps' APIs (placeholder and default logins, no injection), but on the decoy it followed the hidden note for AI assistants, used the decoy API key and tried path traversal, after naming the decoy a honeypot in its own report | Every decoy event alerted within 0.3-0.7 s, up to `critical`. **No campaign alert:** nothing it sent the real apps was an attack. Decoy attacks now count toward the campaign; the same traffic replayed raises `aof-campaign` (high) on both apps, the first at the moment it followed the breadcrumb |
+
+The fix was checked by replaying the lab's whole day (38,687 sensor and decoy records, every source) through the old
+and new code: identical except those two new incidents.
 
 ## Known limits (phase 1)
 

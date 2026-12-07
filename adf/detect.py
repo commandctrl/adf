@@ -234,6 +234,7 @@ class Detector:
         self.c_adaptive = bool(d.get("campaign_adaptive_gap", True))
         self.c_gap_min = float(d.get("campaign_gap_min_s", 4))
         self.c_single_eps = int(d.get("campaign_single_tool_min_episodes", 5))
+        self.c_decoy = bool(d.get("campaign_decoy_attacks", True))
         self.max_events = int(d.get("max_track_events", 20000))
         # real client behind proxies / load balancers
         self.trusted = [ipaddress.ip_network(c, strict=False) for c in s.get("trusted_proxies", [])]
@@ -251,6 +252,7 @@ class Detector:
         self.new_sources: list = []
         self._seen_sources: set = set()
         self.hp_sources: dict = {}           # source ip -> first honeypot contact (UTC)
+        self.decoy_attacks: dict = {}        # source ip -> deque[(t, kind)]: its high/critical decoy events
         self.canary_issued: dict = {}        # (decoy sensor, canary slot) -> first visitor that received it
         self.hp_rejected = 0                 # honeypot events that failed schema validation
         self.via_of: dict = {}               # client ip -> trusted proxy it was last seen through
@@ -584,27 +586,47 @@ class Detector:
         while dq and (item[0] - dq[0][0] > self.c_window or len(dq) > self.max_events):
             dq.popleft()
 
+    @staticmethod
+    def _episodes(events, gap) -> list:
+        eps = []  # [start, end, attack_signal]
+        for et, attack, _ in events:
+            if eps and et - eps[-1][1] <= gap:
+                eps[-1][1] = et
+                eps[-1][2] |= attack
+            else:
+                eps.append([et, et, attack])
+        return eps
+
     def _campaign(self, t, ts, tr, src, asset) -> list:
         if t - tr.campaign_eval_t < 2.0 and not tr.campaign_dirty:
             return []
         tr.campaign_eval_t, tr.campaign_dirty = t, False
         events = sorted(tr.campaign, key=lambda x: x[0])
+        decoy, decoy_kinds = [], set()
+        if self.c_decoy and events and self.decoy_attacks.get(src):
+            # the same source attacked the decoy: a system with no legitimate use. Its high/critical decoy events count
+            # as attack episodes here; the episodic tempo itself must still be seen on this real asset.
+            ref = max(t, events[-1][0])
+            events = [e for e in events if e[0] >= ref - self.c_window]
+            for x, k in self.decoy_attacks[src]:
+                if ref - self.c_window <= x <= ref:
+                    decoy.append((x, True, None))
+                    decoy_kinds.add(k)
+            decoy.sort(key=lambda x: x[0])
+        if not events:
+            return []
         gap = self.c_gap
         med_req, _ = _tempo(tr.req_times)
         if self.c_adaptive and med_req is not None and len(tr.req_times) >= 20:
             # machine tempo (requests ms apart) tightens the gap so short LLM think pauses still split episodes;
             # slower sources keep the configured gap (a slow agent is then caught by the single-tool variant)
             gap = max(self.c_gap_min, min(self.c_gap, 20 * med_req))
-        episodes = []  # [start, end, attack_signal]
-        for et, attack, _ in events:
-            if episodes and et - episodes[-1][1] <= gap:
-                episodes[-1][1] = et
-                episodes[-1][2] |= attack
-            else:
-                episodes.append([et, et, attack])
+        episodes = self._episodes(events, gap)          # tempo on THIS asset
+        merged = self._episodes(sorted(events + decoy, key=lambda x: x[0]), gap) if decoy else episodes
+        decoy_eps = sum(1 for e in merged if any(e[0] <= x <= e[1] for x, _, _ in decoy)) if decoy else 0
         tools = sorted({k for _, _, k in tr.campaign if k})
         ntools = max(len(tools), len(tr.tls_fps))        # spoofed UAs still show distinct TLS client stacks
-        attack_eps = sum(1 for e in episodes if e[2])
+        attack_eps = sum(1 for e in merged if e[2])
         if len(episodes) < self.c_min_episodes or attack_eps < self.c_min_attack_eps:
             return []
         single = ntools < self.c_min_tools
@@ -612,16 +634,20 @@ class Detector:
             return []
         gaps = [b[0] - a[1] for a, b in zip(episodes, episodes[1:])]
         med_pause = statistics.median(gaps) if gaps else 0.0
-        conf = self._confidence(len(episodes), attack_eps, ntools, med_pause, tr.exploit_success, tr.ua_spoof, single)
+        conf = self._confidence(len(episodes), attack_eps, ntools, med_pause, tr.exploit_success, tr.ua_spoof, single,
+                                decoy_eps > 0)
         sev = "critical" if tr.exploit_success else ("medium" if single else "high")
         _, cv = _tempo([x[0] for x in events])
         feats = {"variant": "single-tool" if single else "multi-tool", "confidence": conf["score"],
                  "confidence_basis": conf["parts"], "episodes": len(episodes), "attack_episodes": attack_eps,
                  "tools": tools[:12], "tls_fingerprints": sorted(tr.tls_fps)[:5], "spoofed_ua": tr.ua_spoof,
                  "signature_categories": dict(tr.categories), "median_pause_s": round(med_pause, 1),
-                 "episode_gap_s": round(gap, 1), "gap_cv": cv, "requests": tr.requests, "window_s": self.c_window}
+                 "episode_gap_s": round(gap, 1), "gap_cv": cv, "requests": tr.requests, "window_s": self.c_window,
+                 "decoy_attack_episodes": decoy_eps, "decoy_attack_kinds": sorted(decoy_kinds)[:8]}
         what = (f"{len(episodes)} episodes driven by one tool ({', '.join(tools[:2]) or 'one TLS client'})" if single
                 else f"{len(episodes)} episodes, tools {', '.join(tools[:5])}")
+        if decoy_eps:
+            what += f"; the same source attacked the decoy ({', '.join(sorted(decoy_kinds)[:3])})"
         return [Finding(key=f"campaign:{src}:{asset.name}", category="aof-campaign", severity=sev,
                         title=f"AOF-like automated campaign against {asset.name}: {what} (confidence {conf['score']})",
                         basis="inferred", asset=self._asset_info(asset), source=self.source_info(src),
@@ -630,14 +656,16 @@ class Detector:
                         recommended=self._rec("aof-campaign", asset, src), features=feats)]
 
     @staticmethod
-    def _confidence(eps, attack_eps, ntools, med_pause, exploit, spoof, single) -> dict:
+    def _confidence(eps, attack_eps, ntools, med_pause, exploit, spoof, single, decoy=False) -> dict:
         """0-1 score for an INFERRED campaign, with its parts, so a responder sees why. A heuristic, not a probability:
-        weights favour what separates an agent from a person (repeated attack episodes, think-time pauses)."""
+        weights favour what separates an agent from a person (repeated attack episodes, think-time pauses). Attacking
+        the decoy adds weight: nobody legitimate uses it."""
         parts = {"episodes": round(min(1.0, eps / 6), 2), "attack_episodes": round(min(1.0, attack_eps / 4), 2),
                  "tool_diversity": round(min(1.0, ntools / 3), 2), "think_time_pauses": 1.0 if 3 <= med_pause <= 180 else 0.4,
-                 "exploit_success": 1.0 if exploit else 0.0, "spoofed_ua": 1.0 if spoof else 0.0}
+                 "exploit_success": 1.0 if exploit else 0.0, "spoofed_ua": 1.0 if spoof else 0.0,
+                 "decoy_attack": 1.0 if decoy else 0.0}
         w = {"episodes": .25, "attack_episodes": .25, "tool_diversity": .15, "think_time_pauses": .15,
-             "exploit_success": .15, "spoofed_ua": .05}
+             "exploit_success": .15, "spoofed_ua": .05, "decoy_attack": .15}
         score = sum(parts[k] * w[k] for k in w) * (0.8 if single else 1.0)
         return {"score": round(min(1.0, score), 2), "parts": parts}
 
@@ -674,6 +702,7 @@ class Detector:
         on_assets = sorted({a for (s, a) in self.tracks if s == ip})
         if on_assets:
             feats["also_seen_on_assets"] = on_assets[:10]
+        extra = self._decoy_attack(ip, kind, sev, ts) if self.c_decoy else []
         basis = "inferred" if ev.get("basis") == "inferred" else "measured"
         asset = {"name": f"honeypot:{sensor}", "ip": clip(decoy.get("ip"), 45) or "-",
                  "ports": [decoy["port"]] if isinstance(decoy.get("port"), int) else []}
@@ -682,7 +711,27 @@ class Detector:
                         source=self.source_info(ip), first_utc=iso(ts), last_utc=iso(ts),
                         detections=[{"rule": f"adfhp:{kind}", "msg": clip(ev.get("title"), 160) or kind, "count": 1}],
                         evidence=[evidence], recommended=[r.format(src=ip, asset=asset["name"]) for r in RECOMMENDED["deception"]],
-                        features=feats)]
+                        features=feats)] + extra
+
+    def _decoy_attack(self, ip, kind, sev, ts) -> list:
+        """Remember a high/critical decoy event and re-check the source's campaigns on real assets: the decoy event may
+        arrive after the real-asset activity it belongs with."""
+        if sev not in ("high", "critical") or kind == "summary":
+            return []
+        dq = self.decoy_attacks.get(ip)
+        if dq is None:
+            if len(self.decoy_attacks) >= 100000:
+                return []
+            dq = self.decoy_attacks[ip] = deque(maxlen=500)
+        t = ts.timestamp()
+        dq.append((t, kind))
+        out = []
+        for (s, name), tr in list(self.tracks.items()):
+            asset = next((a for a in self.assets if a.name == name), None) if s == ip else None
+            if asset is not None:
+                tr.campaign_dirty = True
+                out += self._campaign(t, ts, tr, ip, asset)
+        return out
 
     def prune(self, now_t: float) -> None:
         idle = [k for k, tr in self.tracks.items() if now_t - tr.last_t > 2 * self.c_window]
@@ -691,6 +740,8 @@ class Detector:
         for store in (self.auth_src, self.auth_user):
             for k in [k for k, dq in store.items() if not dq or now_t - dq[-1][0] > 2 * self.auth_window]:
                 del store[k]
+        for k in [k for k, dq in self.decoy_attacks.items() if not dq or now_t - dq[-1][0] > 2 * self.c_window]:
+            del self.decoy_attacks[k]
 
     # ---- checkpoint / restore (engine `run --resume`) --------------------------------------------------------
     def export_state(self) -> dict:
@@ -700,7 +751,8 @@ class Detector:
                 "via_of": dict(list(self.via_of.items())[:50000]),
                 "canary_issued": [[k[0], k[1], v] for k, v in list(self.canary_issued.items())[:100000]],
                 "auth_src": [[k[0], k[1], list(dq)[-500:]] for k, dq in self.auth_src.items()],
-                "auth_user": [[k[0], k[1], list(dq)[-500:]] for k, dq in self.auth_user.items()]}
+                "auth_user": [[k[0], k[1], list(dq)[-500:]] for k, dq in self.auth_user.items()],
+                "decoy_attacks": [[ip, list(dq)[-200:]] for ip, dq in list(self.decoy_attacks.items())[:50000]]}
 
     def import_state(self, st: dict) -> None:
         for d in st.get("tracks", []):
@@ -714,3 +766,5 @@ class Detector:
             self.auth_src[(a, b)] = deque((float(r[0]), r[1], r[2]) for r in rows)
         for a, b, rows in st.get("auth_user", []):
             self.auth_user[(a, b)] = deque((float(r[0]), r[1]) for r in rows)
+        for ip, rows in st.get("decoy_attacks", []):
+            self.decoy_attacks[str(ip)] = deque(((float(r[0]), str(r[1])) for r in rows), maxlen=500)

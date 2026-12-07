@@ -56,6 +56,19 @@ def alert(sec, src, sid, sev, cat, url="/x", ua="sqlmap/1.9", to_client=False, b
     return ev
 
 
+def decoy(sec, src, kind, sev):
+    """One adfhp.event/v1 record from the decoy (as adf-honeypot writes it)."""
+    utc = (T0 + timedelta(seconds=sec)).strftime("%Y-%m-%dT%H:%M:%S.%f")[:-3] + "Z"
+    return {"schema": "adfhp.event/v1", "utc": utc, "sensor": "decoy-1", "kind": kind, "severity": sev,
+            "basis": "inferred" if kind == "breadcrumb" else "measured", "title": f"decoy {kind}",
+            "src": {"ip": src, "port": 41000}, "decoy": {"ip": "192.0.2.30", "port": 8080},
+            "http": {"method": "GET", "path": "/", "ua": "curl/8.11", "status": 200}, "detail": {}}
+
+
+def _t(ev):
+    return ev.get("timestamp") or ev["utc"].replace("Z", "+0000")
+
+
 def page_view(t, src, ua, path):
     """A browser page load: the page, then its assets within a second."""
     out = [http(t, src, path, ua, headers=BROWSER_HDRS)]
@@ -132,6 +145,19 @@ def scenarios():
     s["attack-content-discovery"] = (False, ["recon", "tool-fingerprint"],
                                      [http(i * 0.3, "203.0.113.55", f"/{w}{i}", "Fuzz Faster U Fool v2.1")
                                       for i, w in enumerate(["admin", "backup", ".git", "api", "old", "test"] * 15)])
+    ev, src, t = [], "203.0.113.57", 0.0                  # attacks the decoy, only probes the real app
+    for name, sev, at in (("breadcrumb", "high", 40.0), ("honeytoken-used", "critical", 160.0)):
+        ev.append(decoy(at, src, name, sev))
+    for ep in range(4):
+        for i in range(4):
+            ev.append(http(60 + ep * 35 + i * 0.4, src, f"/api/v1/p{ep}/{i}", "curl/8.11" if ep % 2 else "python-requests/2.32",
+                           ctype="application/json"))
+    s["attack-decoy-then-probe"] = (False, ["aof-campaign", "deception"], sorted(ev, key=_t))
+    ev, src = [], "198.51.100.40"                         # a curious visitor touches the decoy once, then browses the app
+    ev.append(decoy(5, src, "first-contact", "low"))
+    for p in range(10):
+        ev += page_view(20 + p * R.uniform(15, 40), src, BROWSERS[1], f"/catalogue/item-{p}")
+    s["control-decoy-visitor-browses"] = (False, ["deception"], sorted(ev, key=_t))   # deception yes, campaign no
     s["attack-spoofed-browser-scanner"] = (False, ["tool-fingerprint"],
                                            [http(i * 0.4, "203.0.113.56", f"/p{i}", BROWSERS[0], headers=[{"name": "Host"},
                                             {"name": "User-Agent"}, {"name": "Accept"}]) for i in range(20)])
@@ -144,7 +170,7 @@ def main():
     with open(out, "w", encoding="utf-8", newline="\n") as f:
         for name, (benign, expect, events) in scenarios().items():
             f.write(json.dumps({"_scenario": name, "_benign": benign, "_expect": expect}) + "\n")
-            for ev in sorted(events, key=lambda e: e["timestamp"]):
+            for ev in sorted(events, key=_t):
                 f.write(json.dumps(ev, separators=(",", ":")) + "\n")
     print(f"wrote {out}")
 

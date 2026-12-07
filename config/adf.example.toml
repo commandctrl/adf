@@ -72,6 +72,8 @@ campaign_min_tools = 2             # distinct clients: user-agent tools or TLS f
 campaign_adaptive_gap = true       # machine-fast sources: the gap tightens toward campaign_gap_min_s
 campaign_gap_min_s = 4
 campaign_single_tool_min_episodes = 5   # one tool driven in this many episodes still counts (lower confidence)
+campaign_decoy_attacks = true      # the source's high/critical adf-honeypot events count as attack episodes; the
+                                   # episodic tempo must still be seen on the real asset itself
 auth_window_s = 300                # auth abuse on login/token endpoints (status codes; usernames from rule 9261040)
 auth_min_failures = 10             # credential guessing from one source
 auth_min_usernames = 5             # password spraying: usernames from one source
