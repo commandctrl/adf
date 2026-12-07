@@ -11,3 +11,16 @@ Scope notes:
   notification channel, or escape the policy engine (for example an LLM proposal that changes severity downward or adds
   an action) is in scope.
 - Bypassing a Suricata rule is a detection gap, not a vulnerability; please open a normal issue with a sample request.
+
+## Verifying a release
+
+Release tags (`v0.2.0` onwards) are signed with an SSH key held by the maintainer; its public key is in
+[`.github/allowed_signers`](.github/allowed_signers). With git 2.34 or later:
+
+```
+git clone https://github.com/commandctrl/adf.git && cd adf
+git -c gpg.ssh.allowedSignersFile=.github/allowed_signers tag -v v0.2.0
+```
+
+A valid tag prints `Good "git" signature for commandctrl@users.noreply.github.com with ED25519 key SHA256:B43Alvc52ygOH8mc6Iqy62tAjTYprPZ06j6KXiIxK1I`.
+Anything else - a missing signature, another key, another fingerprint - means the tag did not come from us.
