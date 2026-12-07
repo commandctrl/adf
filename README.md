@@ -167,6 +167,11 @@ real applications carried `source.honeypot_contact_utc`.
 - The optional ground-truth interface exists for test ranges that host the AOF's own model. A real attacker's LLM
   calls go over TLS to a cloud API and are never visible to ADF.
 
+## More from commandctrl
+
+- [adf-honeypot](https://github.com/commandctrl/adf-honeypot) - the decoy built for the same attackers; its events feed ADF
+- [NYAVS](https://github.com/commandctrl/nyavs) - supply-chain and CI/CD exposure assessment from day zero
+
 ## License
 
 MIT, see [LICENSE](LICENSE).
