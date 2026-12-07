@@ -1,0 +1,164 @@
+# ADF example configuration (phase 1: detect + notify).
+# Copy to /etc/adf/adf.toml. Secrets never go in this file: write ${NAME} and set NAME in /etc/adf/adf.env
+# (root-only, loaded by systemd EnvironmentFile). Disabled channels are not expanded, so their placeholders can stay unset.
+# `adf check-config -c /etc/adf/adf.toml` lists every channel, its placeholders and whether they resolve (never the values).
+
+[engine]
+state_dir = "/var/lib/adf"                       # decisions.jsonl (audit), groundtruth.jsonl, status.json
+eve_path = "/var/log/adf-suricata/eve.json"
+start_at = "end"                                 # "end" = only new traffic; "begin" = process the whole file
+status_every_s = 15
+
+[sensor]
+asset_ifaces = []                                # interfaces in front of the assets; [] = every interface (single-NIC sensor)
+groundtruth_ifaces = []                          # test ranges only: where the AOF's own LLM traffic is visible (scoring, never detection)
+llm_port = 11434
+
+# Protected assets. Only traffic to/from these ip:port pairs is analysed.
+[[asset]]
+name = "web-app"
+ip = "10.0.0.10"
+ports = [443]
+
+# Optional labels for known source ranges (shown in alerts).
+[[source_label]]
+cidr = "10.0.50.0/24"
+label = "authorised-scanner-range"
+
+# adf-honeypot input (optional). Every decoy contact becomes a "deception" finding; a source that touched the decoy is
+# flagged on its findings against real assets (source.honeypot_contact_utc). ADF's user needs read access (group adfhp).
+[honeypot]
+events_path = ""                 # e.g. "/var/lib/adf-honeypot/events.jsonl"
+start_at = "end"
+
+[policy]
+min_severity = "low"            # findings below this are audited, not sent
+dedupe_window_s = 300           # same finding key inside this window -> merged; resend only on severity raise
+reminder_s = 900                # "still active" reminder while a finding keeps firing
+max_alerts_per_hour = 60        # non-critical cap (overflow is counted and reported on the next alert)
+max_critical_per_hour = 30
+kill_switch_file = "/etc/adf/KILL"   # `sudo touch /etc/adf/KILL` -> local channels only until removed
+allowed_actions = ["notify"]    # phase 1: anything else is ignored even if listed here
+llm_max_severity_raise = 1      # an LLM may never lower severity; may raise by at most this many levels
+
+[detect]
+include_response_excerpt = false   # true puts 160 chars of the response (e.g. leaked file content) into alerts
+recon_window_s = 60
+recon_min_requests = 60
+recon_min_distinct_paths = 40
+campaign_window_s = 900
+campaign_episode_gap_s = 8       # pause that separates two activity episodes (LLM "think time")
+campaign_min_episodes = 3
+campaign_min_attack_episodes = 2
+campaign_min_tools = 2
+
+[llm]
+enabled = false                  # optional triage advisor: proposes summary/severity; the policy decides
+url = "http://127.0.0.1:11434"
+model = "qwen3.5:2b-q4_K_M"
+min_severity = "high"
+timeout_s = 90
+send_advisory_updates = false    # true = a second "update" message per high/critical alert carrying the LLM summary
+                                 # (proposals are always audited in decisions.jsonl either way)
+
+# ---------------------------------------------------------------------------------------------------------------------
+# Notification channels. Each has: name, type, enabled, min_severity, optional categories = [...],
+# optional alert_types = ["new","update","reminder"], timeout_s, retries.
+# Categories: exploit-success, vuln-confirmed, ioc-match, deception, aof-campaign, attack-attempt, recon, tool-fingerprint.
+
+[[notify]]
+name = "audit-file"
+type = "file"
+enabled = true
+path = "/var/lib/adf/alerts.jsonl"
+min_severity = "low"
+
+[[notify]]
+name = "ir-webhook"                # canonical adf.alert/v1 JSON; verify X-ADF-Signature = HMAC-SHA256(secret, ts + "." + body)
+type = "webhook"
+enabled = false
+url = "${ADF_WEBHOOK_URL}"
+secret = "${ADF_WEBHOOK_SECRET}"
+headers = { Authorization = "Bearer ${ADF_WEBHOOK_TOKEN}" }
+min_severity = "medium"
+# ca_file = "/etc/adf/ir-ca.pem"   # scoped trust for a private CA (TLS verification is never disabled)
+
+[[notify]]
+name = "ir-slack"
+type = "slack"
+enabled = false
+url = "${ADF_SLACK_WEBHOOK_URL}"
+min_severity = "high"
+
+[[notify]]
+name = "ir-teams"
+type = "teams"
+enabled = false
+url = "${ADF_TEAMS_WORKFLOW_URL}"
+min_severity = "high"
+
+[[notify]]
+name = "ir-email"
+type = "email"
+enabled = false
+smtp_host = "${ADF_SMTP_HOST}"
+smtp_port = 587
+tls = "starttls"                   # starttls | ssl  (none only for a loopback relay)
+username = "${ADF_SMTP_USER}"
+password = "${ADF_SMTP_PASSWORD}"
+from = "${ADF_MAIL_FROM}"
+to = ["${ADF_MAIL_TO}"]
+min_severity = "high"
+
+[[notify]]
+name = "ir-pagerduty"
+type = "pagerduty"
+enabled = false
+routing_key = "${ADF_PAGERDUTY_ROUTING_KEY}"
+min_severity = "critical"
+
+[[notify]]
+name = "siem-syslog"
+type = "syslog"
+enabled = false
+host = "${ADF_SYSLOG_HOST}"
+port = 514
+protocol = "tcp"
+min_severity = "low"
+
+[[notify]]
+name = "ir-jira"
+type = "ticket"
+enabled = false
+system = "jira"
+base_url = "${ADF_JIRA_URL}"
+username = "${ADF_JIRA_USER}"
+token = "${ADF_JIRA_TOKEN}"
+project_key = "${ADF_JIRA_PROJECT}"
+issue_type = "Task"
+min_severity = "high"
+
+[[notify]]
+name = "ir-servicenow"
+type = "ticket"
+enabled = false
+system = "servicenow"
+base_url = "${ADF_SNOW_URL}"
+username = "${ADF_SNOW_USER}"
+token = "${ADF_SNOW_PASSWORD}"
+table = "incident"
+min_severity = "high"
+
+[[notify]]
+name = "custom-script"             # any integration: program gets the alert JSON on stdin (no shell)
+type = "command"
+enabled = false
+argv = ["/usr/local/bin/adf-to-my-soar"]
+env = { SOAR_TOKEN = "${ADF_SOAR_TOKEN}" }
+min_severity = "medium"
+
+# [[notify]]
+# name = "my-adapter"              # your own Python class (subclass adf.notify.Channel); trusted config only
+# type = "custom"
+# class = "my_company.adf_channels:MyChannel"
+# enabled = false

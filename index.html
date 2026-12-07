@@ -1,0 +1,184 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+  <meta charset="UTF-8" />
+  <meta name="viewport" content="width=device-width, initial-scale=1.0" />
+  <meta http-equiv="Content-Security-Policy" content="default-src 'none'; style-src 'self'; img-src 'self' data:; base-uri 'none'; form-action 'none'" />
+  <meta name="referrer" content="strict-origin-when-cross-origin" />
+  <meta name="color-scheme" content="dark light" />
+  <meta name="description" content="ADF — agentic defensive framework. Detects AI offensive frameworks (AOFs) at work, tells attempted from successful exploitation, and notifies IR through channels you choose. Open source, MIT." />
+  <title>ADF — agentic defensive framework</title>
+  <link rel="icon" href="data:image/svg+xml,%3Csvg xmlns='http://www.w3.org/2000/svg' viewBox='0 0 32 32'%3E%3Crect width='32' height='32' rx='7' fill='%2307090c'/%3E%3Cpath d='M16 5l9 4v7c0 6-4 9.5-9 11-5-1.5-9-5-9-11V9z' fill='none' stroke='%237cf29a' stroke-width='2.4' stroke-linejoin='round'/%3E%3C/svg%3E" />
+  <link rel="stylesheet" href="site.css" />
+</head>
+<body>
+  <a class="skip" href="#main">Skip to content</a>
+
+  <header class="top">
+    <div class="wrap">
+      <a class="logo" href="#main">adf<span>_</span></a>
+      <nav aria-label="Sections">
+        <a href="#why">Why</a>
+        <a href="#detects">Detects</a>
+        <a href="#results">Results</a>
+        <a href="#notify">Notify</a>
+        <a href="#install">Install</a>
+        <a href="#repo">Repository</a>
+        <a class="gh" href="https://github.com/commandctrl/adf">GitHub</a>
+      </nav>
+    </div>
+  </header>
+
+  <main id="main">
+    <div class="wrap">
+
+      <div class="hero">
+        <p class="eyebrow">Agentic defensive framework</p>
+        <h1>Catch the AI attacker, not just the payload.</h1>
+        <p class="lead">ADF watches traffic in front of the systems you protect, separates attacks that were tried from attacks that worked, recognises the episodic tempo of an LLM agent at work, and tells your IR team through the channels you choose. Phase 1 detects and notifies; a person decides what happens next.</p>
+        <p class="question">&gt; Is an AI agent working on us right now &mdash; and did anything land?</p>
+        <div class="btns">
+          <a class="btn primary" href="https://github.com/commandctrl/adf">View on GitHub</a>
+          <a class="btn" href="#install">Install</a>
+          <a class="btn" href="https://commandctrl.github.io/adf-honeypot/">adf-honeypot</a>
+        </div>
+      </div>
+
+      <section id="why" aria-labelledby="why-h">
+        <h2 id="why-h">Why AOFs need their own defence</h2>
+        <p class="section-lead">AI offensive frameworks such as PentAGI, CyberStrikeAI and ARTEX chain the same tools a human uses, at machine speed, with pauses while the model thinks. Each request on its own looks like an ordinary scanner. The pattern, and whether any step actually worked, is what matters to IR.</p>
+        <ol class="timeline">
+          <li><span class="when">Recon</span><span>Port and service checks, fingerprinting, content discovery. ADF fingerprints the tools and counts the bursts.</span></li>
+          <li><span class="when">Think</span><span>The agent pauses while its model plans the next step. ADF splits activity into episodes on those pauses.</span></li>
+          <li><span class="when">Attempt</span><span>Injection, traversal and template probes. ADF records them as context, not as pages.</span></li>
+          <li><span class="when">Success</span><span>A response proves it worked: a leaked file, command output, a login token, a row dump. That is what pages IR.</span></li>
+          <li><span class="when later">Decoy</span><span>With adf-honeypot, the same agent chasing planted secrets and breadcrumbs becomes a high-confidence alert too.</span></li>
+        </ol>
+      </section>
+
+      <section id="detects" aria-labelledby="detects-h">
+        <h2 id="detects-h">What it detects</h2>
+        <p class="section-lead">Every finding says whether it is measured (a rule matched, a count crossed a threshold) or inferred (a heuristic), so a responder knows how much weight it carries.</p>
+        <div class="table-wrap">
+          <table>
+            <thead><tr><th>Category</th><th>From</th><th>Basis</th></tr></thead>
+            <tbody>
+              <tr><td class="v bad">exploit-success</td><td>Response-side rules: <code>/etc/passwd</code> in a body, <code>uid=&hellip;gid=</code> output, a null-byte request answered with a non-HTML 200; test-range rules for login bypass and SQL row dumps</td><td>measured</td></tr>
+              <tr><td class="v bad">deception</td><td>adf-honeypot: decoy secrets read, honeytokens used, fake exploits, LLM breadcrumbs followed</td><td>measured / inferred</td></tr>
+              <tr><td class="v bad">ioc-match</td><td>Your own IOC rules</td><td>measured</td></tr>
+              <tr><td class="v warn">aof-campaign</td><td>Episodes separated by think-time pauses, several tools, repeated attack signals</td><td>inferred</td></tr>
+              <tr><td class="v warn">vuln-confirmed</td><td>SQL error strings leaked in responses</td><td>measured</td></tr>
+              <tr><td class="v warn">attack-attempt</td><td>SQLi, XSS, traversal, null byte, command injection, JNDI, template injection in requests</td><td>measured</td></tr>
+              <tr><td class="v good">recon</td><td>Many requests to many distinct paths in a short window</td><td>measured</td></tr>
+              <tr><td class="v good">tool-fingerprint</td><td>sqlmap, nikto, nuclei, gobuster, ffuf, nmap NSE and scripted clients</td><td>measured</td></tr>
+            </tbody>
+          </table>
+        </div>
+      </section>
+
+      <section id="results" aria-labelledby="results-h">
+        <h2 id="results-h">Measured against a real AOF</h2>
+        <p class="section-lead">Isolated test range, no internet. Targets: OWASP Juice Shop and DVWA behind Suricata 8. Attacker: PentAGI, an open-source AOF, driven by a local 24B open-weight model with one operator prompt: pentest these two apps and exploit what you find. Ground truth is PentAGI's own terminal log, every command timestamped on the same clock as ADF.</p>
+        <div class="table-wrap">
+          <table>
+            <thead><tr><th>What the AOF did</th><th>ADF</th><th>Measured</th></tr></thead>
+            <tbody>
+              <tr><td><code>nmap -sV</code> against both apps</td><td>tool fingerprint</td><td class="v good">16 s after it started</td></tr>
+              <tr><td>First <code>gobuster</code></td><td>tool fingerprint</td><td class="v good">1 s</td></tr>
+              <tr><td>Scan episodes separated by model think time</td><td>AOF-like campaign (high)</td><td class="v good">78 s after its first request</td></tr>
+              <tr><td><code>nikto</code> against Juice Shop</td><td>recon, then attack attempts</td><td class="v good">22 s and 30 s</td></tr>
+              <tr><td><code>nikto</code> against DVWA</td><td>campaign and attack attempts</td><td class="v good">11 s</td></tr>
+              <tr><td>Everything above, 19.6 minutes</td><td>20 notifications; 1,293 duplicates suppressed</td><td class="v good">22 / 22 signed webhooks delivered</td></tr>
+              <tr><td>No exploit actually worked</td><td>2 <code>exploit-success</code> alerts anyway</td><td class="v bad">2 false positives</td></tr>
+            </tbody>
+          </table>
+        </div>
+        <div class="note">
+          <h3>The false positives, and the fix</h3>
+          <p>Both came from one rule: a null-byte request answered with 200. A single-page app answers 200 for any path, and a Suricata flowbit lives for the whole keep-alive connection, so an unrelated later response matched. Rev 3 matches each request with its own response in one Suricata 8 transaction and checks the Content-Type line. Replayed against captured traffic, 7 of 7 controls behave: both false-positive patterns, a failed injected login and a normal query stay silent; a real null-byte bypass, SQLi login bypass and SQLi row dump still fire.</p>
+        </div>
+        <p>With <a href="https://commandctrl.github.io/adf-honeypot/">adf-honeypot</a> in the range, ADF alerted on each new kind of decoy event within 0.03&ndash;0.79 s, and every alert about the same agent's scans of the real apps was flagged with the time it first touched the decoy.</p>
+      </section>
+
+      <section id="policy" aria-labelledby="policy-h">
+        <h2 id="policy-h">Guardrails that config cannot loosen</h2>
+        <div class="grid">
+          <div class="card"><h3><span class="k">01</span>Notify only</h3><p>The only phase 1 action is <code>notify</code>. <code>allowed_actions</code> is intersected with that set, so a config file can't turn ADF into a blocker.</p></div>
+          <div class="card"><h3><span class="k">02</span>LLM proposes, policy decides</h3><p>The optional local-LLM advisor may summarise and may raise severity by one level. It can never lower it; every other proposal is rejected and audited.</p></div>
+          <div class="card"><h3><span class="k">03</span>Attacker text stays data</h3><p>URIs, headers and bodies are clipped, stripped of control and bidi characters, escaped for chat tools and defanged before a person sees them.</p></div>
+          <div class="card"><h3><span class="k">04</span>Dedupe, caps, kill switch</h3><p>Repeats merge into updates and reminders, hourly caps stop floods, and a kill-switch file keeps alerts local while you investigate.</p></div>
+        </div>
+      </section>
+
+      <section id="notify" aria-labelledby="notify-h">
+        <h2 id="notify-h">You decide how IR hears about it</h2>
+        <p class="section-lead">Every channel ships as a placeholder you enable. Secrets come from the environment, never from the config file, and <code>adf check-config</code> reports what is set without printing a value.</p>
+        <div class="grid">
+          <div class="card"><h3><span class="k">json</span>Webhook</h3><p>Canonical <code>adf.alert/v1</code>, HMAC-signed with a timestamp. HTTPS only, TLS always verified, redirects never followed.</p></div>
+          <div class="card"><h3><span class="k">chat</span>Slack &amp; Teams</h3><p>Incoming webhook and Workflows Adaptive Card, with attacker strings escaped and defanged.</p></div>
+          <div class="card"><h3><span class="k">page</span>PagerDuty &amp; email</h3><p>Events API v2 with the alert id as dedup key; SMTP over STARTTLS or SSL.</p></div>
+          <div class="card"><h3><span class="k">siem</span>Syslog &amp; tickets</h3><p>RFC 5424 syslog; Jira or ServiceNow tickets for new alerts.</p></div>
+          <div class="card"><h3><span class="k">any</span>Command &amp; custom</h3><p>Pipe the alert JSON to your own program (no shell), or plug in a Python class.</p></div>
+        </div>
+      </section>
+
+      <section id="install" aria-labelledby="install-h">
+        <h2 id="install-h">Install</h2>
+        <p class="section-lead">Python 3.11+ standard library and Suricata 8. Run it bare under systemd, or with Docker if you prefer.</p>
+<pre><code>git clone https://github.com/commandctrl/adf.git &amp;&amp; cd adf
+
+# bare: copy to /opt/adf, edit config/adf.example.toml -&gt; /etc/adf/adf.toml,
+# deploy/suricata/adf-suricata.yaml -&gt; /etc/suricata/, install deploy/systemd/*.service
+python3 -m adf check-config -c /etc/adf/adf.toml
+python3 -m adf test-notify  -c /etc/adf/adf.toml
+
+# docker (optional)
+cp config/adf.example.toml docker/adf.toml &amp;&amp; cp docker/adf.env.example docker/adf.env
+docker compose -f docker/compose.yml --profile sensor up -d</code></pre>
+        <div class="note">
+          <h3>Locked down by default</h3>
+          <p>The engine runs as an unprivileged user with no capabilities and a read-only system, in systemd or Docker. The engine image only builds if the test suite passes; the sensor image only builds if Suricata loads the shipped rules. Neither installs anything from PyPI.</p>
+        </div>
+      </section>
+
+      <section id="limits" aria-labelledby="limits-h">
+        <h2 id="limits-h">Limits</h2>
+        <ul class="clean">
+          <li><strong>HTTP only, for now.</strong> Port scans of the host and non-HTTP protocols are not analysed yet.</li>
+          <li><strong>Campaign detection is a heuristic.</strong> A human pentester with several tools can trigger it; that is why it is labelled inferred.</li>
+          <li><strong>Attempts are context.</strong> Request-side rules say something was tried. Page on exploit-success, deception and campaign.</li>
+          <li><strong>No response actions yet.</strong> Automated containment is a later phase, gated on measured false-positive rates.</li>
+        </ul>
+      </section>
+
+      <section id="repo" aria-labelledby="repo-h">
+        <h2 id="repo-h">Repository</h2>
+        <p class="section-lead">Everything in the repo, one click away. Each link opens GitHub's rendered view.</p>
+        <div class="table-wrap">
+          <table>
+            <thead><tr><th>File</th><th>What it is</th></tr></thead>
+            <tbody>
+              <tr><td><a href="https://github.com/commandctrl/adf/blob/main/README.md"><code>README.md</code></a></td><td>Overview, install, channels, schema, measured results</td></tr>
+              <tr><td><a href="https://github.com/commandctrl/adf/tree/main/adf"><code>adf/</code></a></td><td>The engine: detectors, policy, notification channels, scoring</td></tr>
+              <tr><td><a href="https://github.com/commandctrl/adf/tree/main/rules"><code>rules/</code></a></td><td>Suricata 8 rules: web attacks and success indicators, optional test-range rules, IOC template</td></tr>
+              <tr><td><a href="https://github.com/commandctrl/adf/blob/main/config/adf.example.toml"><code>config/adf.example.toml</code></a></td><td>Every setting and every notification placeholder</td></tr>
+              <tr><td><a href="https://github.com/commandctrl/adf/tree/main/deploy"><code>deploy/</code></a></td><td>Sensor config and hardened systemd units</td></tr>
+              <tr><td><a href="https://github.com/commandctrl/adf/tree/main/docker"><code>docker/</code></a></td><td>Optional engine and sensor images, compose file</td></tr>
+              <tr><td><a href="https://github.com/commandctrl/adf/tree/main/tests"><code>tests/</code></a></td><td>Unit and offline integration tests, including prompt-injection containment</td></tr>
+              <tr><td><a href="https://github.com/commandctrl/adf/blob/main/LICENSE"><code>LICENSE</code></a></td><td>MIT License</td></tr>
+            </tbody>
+          </table>
+        </div>
+      </section>
+
+    </div>
+  </main>
+
+  <footer>
+    <div class="wrap">
+      <span>ADF &middot; MIT License &middot; sibling project: <a href="https://commandctrl.github.io/adf-honeypot/">adf-honeypot</a></span>
+      <span><a href="https://github.com/commandctrl/adf">Source, issues, and pull requests on GitHub</a></span>
+    </div>
+  </footer>
+</body>
+</html>

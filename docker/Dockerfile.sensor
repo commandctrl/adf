@@ -1,0 +1,16 @@
+# Optional ADF sensor image: Suricata from Debian's signed archive (apt verifies the package signatures),
+# on a digest-pinned Debian base. Runs passive IDS only (af-packet), never inline.
+# Build from the repo root:  docker build -f docker/Dockerfile.sensor -t adf-sensor:local .
+
+FROM debian:trixie-slim@sha256:8aa5a7bf5a1955bddbe7d74fcdd0b91ab30e74362a8b73af672b0481b35b44a0
+# Suricata 8 (trixie-backports, same Debian archive signing keys): ADF's success rules use 8's transactional "=>" form
+RUN echo "deb http://deb.debian.org/debian trixie-backports main" > /etc/apt/sources.list.d/backports.list \
+ && apt-get update \
+ && DEBIAN_FRONTEND=noninteractive apt-get install -y --no-install-recommends -t trixie-backports suricata \
+ && rm -rf /var/lib/apt/lists/* \
+ && install -d -m 0755 /opt/adf/rules /var/log/adf-suricata
+COPY rules/ /opt/adf/rules/
+COPY deploy/suricata/adf-suricata.yaml /etc/suricata/adf-suricata.yaml
+# the image only builds if the shipped config and rules load
+RUN suricata -T -c /etc/suricata/adf-suricata.yaml -l /tmp
+ENTRYPOINT ["suricata", "-c", "/etc/suricata/adf-suricata.yaml", "--af-packet"]

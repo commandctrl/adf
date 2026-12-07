@@ -1,0 +1,101 @@
+%YAML 1.1
+---
+# ADF sensor config (Suricata 8+, passive IDS only; the success rules use Suricata 8 transactional rules).
+# Install as /etc/suricata/adf-suricata.yaml; the distro
+# /etc/suricata/suricata.yaml is left untouched. Edit the three marked values for your network.
+vars:
+  address-groups:
+    HOME_NET: "[192.0.2.0/24]"          # EDIT 1: your protected asset subnets
+    EXTERNAL_NET: "any"
+  port-groups:
+    HTTP_PORTS: "[80,443,3000,8080]"
+
+default-log-dir: /var/log/adf-suricata/
+classification-file: /etc/suricata/classification.config
+reference-config-file: /etc/suricata/reference.config
+default-rule-path: /opt/adf/rules           # EDIT 3 if ADF lives elsewhere
+rule-files:
+  - adf-web.rules
+  # - adf-testrange.rules    # only if you run OWASP Juice Shop / DVWA as test targets
+  # - local-iocs.rules       # your own IOCs (see local-iocs.rules.example)
+
+outputs:
+  - eve-log:
+      enabled: yes
+      filetype: regular
+      filename: eve.json
+      community-id: yes
+      types:
+        - alert:
+            payload: no
+            payload-printable: yes
+            http-body-printable: yes
+            metadata: yes
+            tagged-packets: no
+        - http:
+            extended: yes
+  - stats:
+      enabled: no
+
+logging:
+  default-log-level: notice
+  outputs:
+    - console:
+        enabled: yes
+    - file:
+        enabled: yes
+        level: info
+        filename: suricata.log
+
+af-packet:
+  # EDIT 2: the interface(s) in front of the assets (a SPAN/mirror port, a bridge, or the host's own NIC).
+  # Must match [sensor] asset_ifaces in adf.toml (or leave asset_ifaces empty for a single-interface sensor).
+  - interface: eth1
+    cluster-id: 66
+    cluster-type: cluster_flow
+    defrag: yes
+    checksum-checks: no            # offloaded checksums on virtual/bridge interfaces would drop otherwise
+  # Optional ground truth in a test range that hosts the AOF's own model (scoring only, never detection input):
+  # - interface: lab0
+  #   cluster-id: 67
+  #   cluster-type: cluster_flow
+  #   defrag: yes
+  #   checksum-checks: no
+
+pcap-file:
+  checksum-checks: no
+
+stream:
+  memcap: 128mb
+  checksum-validation: no
+  reassembly:
+    memcap: 256mb
+    depth: 4mb
+
+app-layer:
+  protocols:
+    http:
+      enabled: yes
+      libhtp:
+        default-config:
+          personality: IDS
+          request-body-limit: 1mb
+          response-body-limit: 1mb
+          request-body-minimal-inspect-size: 32kb
+          request-body-inspect-window: 4kb
+          response-body-minimal-inspect-size: 40kb
+          response-body-inspect-window: 16kb
+          response-body-decompress-layer-limit: 2
+          http-body-inline: auto
+          double-decode-path: no
+          double-decode-query: no
+    tls:
+      enabled: yes
+
+host-mode: auto
+runmode: workers
+max-pending-packets: 1024
+unix-command:
+  enabled: no
+detect:
+  profile: low

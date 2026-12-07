@@ -1,0 +1,33 @@
+[Unit]
+Description=ADF test webhook sink (loopback; stands in for an IR team endpoint during tests)
+After=network.target
+
+[Service]
+Type=simple
+User=adf
+Group=adf
+EnvironmentFile=/etc/adf/adf.env
+WorkingDirectory=/opt/adf
+ExecStart=/usr/bin/python3 -E -s -m adf sink --bind 127.0.0.1 --port 9099 --out /var/lib/adf/sink.jsonl
+Restart=on-failure
+RestartSec=5
+StateDirectory=adf
+StateDirectoryMode=0750
+NoNewPrivileges=yes
+ProtectSystem=strict
+ProtectHome=yes
+PrivateTmp=yes
+PrivateDevices=yes
+ProtectKernelTunables=yes
+ProtectKernelModules=yes
+ProtectControlGroups=yes
+RestrictAddressFamilies=AF_INET AF_INET6
+RestrictNamespaces=yes
+LockPersonality=yes
+SystemCallArchitectures=native
+SystemCallFilter=@system-service
+CapabilityBoundingSet=
+MemoryMax=128M
+
+[Install]
+WantedBy=multi-user.target

@@ -1,0 +1,7 @@
+__pycache__/
+*.pyc
+docker/adf.toml
+docker/adf.env
+*.env
+!docker/adf.env.example
+/state/

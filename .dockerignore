@@ -1,0 +1,8 @@
+.git
+**/__pycache__
+**/*.pyc
+docker/adf.env
+docker/adf.toml
+*.env
+index.html
+site.css

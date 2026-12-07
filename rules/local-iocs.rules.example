@@ -1,0 +1,13 @@
+# Template for your own IOC rules (copy to local-iocs.rules and add it to rule-files in adf-suricata.yaml).
+# Reserve sid 9260000-9260999 for local IOCs so they never collide with ADF's rules.
+# adf_category ioc-match makes ADF treat a hit as a known-bad indicator; pick adf_severity per indicator.
+# Addresses below are RFC 5737 documentation ranges - replace them; this file ships with no real indicators.
+
+# Callback to a known C2 address (any port):
+# alert ip $HOME_NET any -> 203.0.113.66 any (msg:"LOCAL IOC traffic to known C2 203.0.113.66"; classtype:trojan-activity; metadata:adf_severity critical, adf_category ioc-match; sid:9260001; rev:1;)
+
+# Implant beacon with a static header value:
+# alert http any any -> any any (msg:"LOCAL IOC implant static header"; flow:established,to_server; http.header_names; content:"X-Example-Token"; nocase; classtype:trojan-activity; metadata:adf_severity critical, adf_category ioc-match; sid:9260002; rev:1;)
+
+# Distinctive URI path used by a tool or implant:
+# alert http any any -> any any (msg:"LOCAL IOC beacon path"; flow:established,to_server; http.uri; content:"/example/beacon/"; startswith; classtype:trojan-activity; metadata:adf_severity high, adf_category ioc-match; sid:9260003; rev:1;)

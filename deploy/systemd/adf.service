@@ -1,0 +1,42 @@
+[Unit]
+Description=ADF engine - phase 1 detect + notify (no response actions)
+After=adf-suricata.service adf-sink.service
+Wants=adf-suricata.service
+
+[Service]
+Type=simple
+User=adf
+Group=adf
+EnvironmentFile=-/etc/adf/adf.env
+WorkingDirectory=/opt/adf
+ExecStartPre=-/usr/bin/python3 -E -s -m adf check-config -c /etc/adf/adf.toml
+ExecStart=/usr/bin/python3 -E -s -m adf run -c /etc/adf/adf.toml
+Restart=on-failure
+RestartSec=5
+StateDirectory=adf
+StateDirectoryMode=0750
+ReadOnlyPaths=/var/log/adf-suricata
+NoNewPrivileges=yes
+ProtectSystem=strict
+ProtectHome=yes
+PrivateTmp=yes
+PrivateDevices=yes
+ProtectKernelTunables=yes
+ProtectKernelModules=yes
+ProtectKernelLogs=yes
+ProtectControlGroups=yes
+ProtectClock=yes
+ProtectHostname=yes
+RestrictAddressFamilies=AF_INET AF_INET6 AF_UNIX
+RestrictNamespaces=yes
+RestrictRealtime=yes
+RestrictSUIDSGID=yes
+LockPersonality=yes
+SystemCallArchitectures=native
+SystemCallFilter=@system-service
+CapabilityBoundingSet=
+AmbientCapabilities=
+MemoryMax=512M
+
+[Install]
+WantedBy=multi-user.target

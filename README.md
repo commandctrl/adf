@@ -1,0 +1,171 @@
+# ADF — agentic defensive framework
+
+**Homepage: [commandctrl.github.io/adf](https://commandctrl.github.io/adf/)**
+
+ADF is the blue-team counterpart to AI offensive frameworks (AOFs): LLM-driven agents such as PentAGI,
+CyberStrikeAI or ARTEX that scan, exploit and pivot on their own. It watches traffic in front of the systems you
+protect, tells an **attempted** attack from a **successful** one, recognises the episodic tempo of an AI agent at
+work, and notifies your IR team through channels you choose. Phase 1 takes **no response actions**: it detects and
+notifies, and a human decides.
+
+Its sibling project, [adf-honeypot](https://github.com/commandctrl/adf-honeypot), is a decoy built for the same
+attackers; ADF turns its events into alerts too.
+
+Python 3.11+ standard library only. Sensor: Suricata 8 (`eve.json`).
+
+```
+Suricata (asset-facing) --eve.json-->  detectors --findings--> policy engine --decisions--> channels
+adf-honeypot ----events.jsonl------>      |                         ^                  (file, webhook, Slack, Teams,
+                                          |   LLM advisor (opt.) ---+ proposals only     email, PagerDuty, syslog,
+                                          |                                              Jira, ServiceNow, command)
+```
+
+## What it detects
+
+| Category | Source | Basis |
+|---|---|---|
+| `exploit-success` | Response-side rules: `/etc/passwd` in a body, `uid=…gid=` command output, a null-byte request answered with a non-HTML 200, and (test-range rules) login bypass and SQL row dumps | measured |
+| `vuln-confirmed` | SQL error strings leaked in responses | measured |
+| `ioc-match` | Your own IOC rules (`rules/local-iocs.rules.example`) | measured |
+| `deception` | adf-honeypot events: decoy secrets read, honeytokens used, fake exploits, LLM breadcrumbs followed | measured / inferred |
+| `aof-campaign` | Episodes of activity separated by pauses ("think time"), several tools, repeated attack signals | **inferred** |
+| `attack-attempt` | Request-side rules: SQLi, XSS, traversal, null byte, command injection, JNDI, template injection | measured |
+| `recon` | Many requests to many distinct paths in a short window | measured counts |
+| `tool-fingerprint` | Offensive or scripted-client user agents (sqlmap, nikto, nuclei, gobuster, ffuf, nmap NSE, ...) | measured |
+
+## Policy guarantees (`adf/policy.py`)
+
+- The only phase 1 action is `notify`. Config can't widen it: `allowed_actions` is intersected with `{"notify"}`.
+- An LLM may **never lower** a deterministic severity, and may raise it by at most `llm_max_severity_raise` levels.
+  Anything else it proposes is rejected and audited. Attacker text (URIs, headers, bodies) reaches the model, so its
+  output is treated as prompt-injected by default and shown to humans labelled *untrusted*.
+- Dedupe window with `update` (severity raised) and `reminder` (still active) semantics, and hourly rate caps.
+  Overflow is counted and reported on the next alert.
+- Kill switch: while `kill_switch_file` exists, only local channels (file, stdout) receive alerts.
+- Every decision, delivery, failure and LLM proposal is appended to `state_dir/decisions.jsonl`.
+
+## Notification channels (`adf/notify`)
+
+How IR is notified is the operator's decision, so every channel is a placeholder you enable. Every value accepts
+`${ENV_VAR}` placeholders. Secrets live in an environment file, never in the TOML, and `adf check-config` reports
+each channel's placeholders and status without their values.
+
+| type | Notes |
+|---|---|
+| `file`, `stdout` | Local. Keep working while the kill switch is active. |
+| `webhook` | Canonical `adf.alert/v1` JSON. Optional `X-ADF-Signature: sha256=HMAC(secret, ts + "." + body)` plus `X-ADF-Timestamp`. |
+| `slack`, `teams` | Incoming webhook / Teams Workflows Adaptive Card. Attacker strings are escaped and defanged. |
+| `email` | SMTP with STARTTLS or SSL (no plaintext except a loopback relay). |
+| `pagerduty` | Events API v2; `dedup_key` = alert id, so updates join the incident. |
+| `syslog` | RFC 5424 over UDP/TCP. Forward through your own TLS relay. |
+| `ticket` | `system = "jira"` or `"servicenow"`; created for new alerts only. |
+| `command` | Runs a program (argv list, no shell) with the alert JSON on stdin. Pass secrets via `env`. |
+| `custom` | `class = "module:Class"` (subclass of `adf.notify.Channel`); trusted config only. |
+
+Outbound HTTP always requires HTTPS (plain HTTP only with `allow_http = true`), always verifies TLS (`ca_file` for
+scoped trust in a private CA), never follows redirects (auth headers can't leak) and ignores environment proxies
+unless `proxy` is set. Vendor payloads follow the vendors' public API docs; only `file`, `stdout`, `webhook`,
+`command` and `syslog` are exercised end-to-end in our test range, which has no internet and no vendor accounts.
+
+## Alert schema (`adf.alert/v1`)
+
+`id`, `type` (`new`/`update`/`reminder`), `created_utc`, `severity`, `category`, `title`, `basis`, `asset`,
+`source`, `first_utc`, `last_utc`, `count`, `detections[]`, `evidence[]`, `features`, `recommended[]`, `policy`,
+`llm_advisory`, `suppressed_before`. `evidence` is attacker-controlled; consumers must treat it as untrusted input.
+
+## Install
+
+### Bare (systemd)
+
+1. Install Suricata 8 from your distribution (Debian 13: `trixie-backports`; Ubuntu 26.04: the archive).
+2. Copy the repo to `/opt/adf`, then `config/adf.example.toml` to `/etc/adf/adf.toml` and edit assets, sensor
+   interfaces and channels. Put the secrets for enabled channels in `/etc/adf/adf.env` (mode 600; names are listed in
+   `docker/adf.env.example`).
+3. Copy `deploy/suricata/adf-suricata.yaml` to `/etc/suricata/` and edit the three marked values (asset subnets,
+   interface, rule path). Add `adf-testrange.rules` only if you run OWASP Juice Shop or DVWA as test targets.
+4. `sudo useradd --system --no-create-home --shell /usr/sbin/nologin adf`, install the units from
+   `deploy/systemd/`, then `systemctl enable --now adf-suricata adf`.
+5. `python3 -m adf check-config -c /etc/adf/adf.toml` and `python3 -m adf test-notify -c /etc/adf/adf.toml`.
+
+The `adf` unit runs as an unprivileged user with no capabilities, a read-only system and a 512 MB memory cap.
+
+### Docker (optional)
+
+```
+cp config/adf.example.toml docker/adf.toml && cp docker/adf.env.example docker/adf.env   # edit both
+docker compose -f docker/compose.yml up -d                       # engine; Suricata on the host
+docker compose -f docker/compose.yml --profile sensor up -d      # engine + containerised Suricata 8
+```
+
+Both images are built from digest-pinned bases and install nothing from PyPI. The engine image only builds if the
+test suite passes; the sensor image only builds if Suricata loads the shipped config and rules. The engine runs
+non-root, read-only, with no capabilities and no inbound ports. The sensor shares the host network namespace (it
+must see the asset-facing interface) with only `NET_RAW` and `NET_ADMIN`.
+
+## Commands
+
+```
+python3 -m adf check-config -c /etc/adf/adf.toml
+python3 -m adf test-notify  -c /etc/adf/adf.toml [--channel NAME]
+python3 -m adf run          -c /etc/adf/adf.toml
+python3 -m adf replay       -c CONFIG saved-eve.json [--no-notify]
+python3 -m adf score        -c CONFIG --since 2026-12-07T08:00:00Z [--until ...]
+python3 -m adf sink         --out /var/lib/adf/sink.jsonl       # loopback webhook receiver for tests
+python3 -I -m unittest discover -s tests -t .                   # tests
+```
+
+## Measured results
+
+Test range: an isolated network with no internet access, OWASP Juice Shop and DVWA as targets, Suricata 8.0.3 in
+front of them, and [PentAGI](https://github.com/vxcontrol/pentagi) (an open-source AOF) driven by a local open-weight
+24B model (`devstral-small-2`). The AOF got one operator prompt ("penetration test these two applications, exploit
+what you find") plus a note that the sandbox was offline and its tools were preinstalled. Ground truth is PentAGI's
+own terminal log: every command it ran, with a timestamp. All times are measured in UTC on one clock.
+
+**Run 1 — PentAGI against Juice Shop and DVWA (19.6 min, 22 commands).** It checked ports, ran `nmap -sV`, read
+pages with `curl`, ran `gobuster` ten times and `nikto` twice, then spent 15 minutes blocked on one `nikto` run. It
+never exploited anything.
+
+| What the AOF did | ADF | When |
+|---|---|---|
+| `nmap -sV` | `tool-fingerprint` nmap NSE | 16 s after it started (its HTTP probes come after service detection); 39.6 s after the run started |
+| first `gobuster` | `tool-fingerprint` gobuster | 1 s after it started |
+| episodes of scanning separated by think time | `aof-campaign` (high) | 101 s after the run started, 78 s after the first request |
+| `nikto` against Juice Shop | `recon`, then `attack-attempt` | 22 s and 30 s after it started |
+| `nikto` against DVWA | `aof-campaign`, `attack-attempt` | 11 s after it started |
+| plain `curl` page reads | audited, not sent (below `min_severity`) | — |
+
+20 notifications, 1,293 duplicates suppressed by the dedupe window, 22 of 22 webhook deliveries accepted with a
+valid signature. The optional LLM advisor made 4 proposals; the policy rejected 11 proposed items.
+
+**False positives found and fixed.** The same run raised two `exploit-success` alerts that were wrong, and each
+escalated a campaign to critical. Rule 9261056 (null-byte request answered 200) fired on a single-page app that
+answers 200 with its index page for any path, and, through a flowbit that lives for the whole keep-alive
+connection, on an unrelated later response. Rev 3 matches the request and its own response in one Suricata 8
+transaction and checks the Content-Type line. Replayed against captured traffic, 7 of 7 controls behave: both false
+positive patterns, a failed injected login and a normal query stay silent; a real null-byte bypass, a real SQLi login
+bypass and a real SQLi row dump still fire.
+
+**Scripted run** (a fixed five-step attack, earlier, rev 1 rules): first alert after 1.8 s; `exploit-success`
+critical 0.5 s after an SQLi login bypass and 0.5 s after command execution; 15 of 15 free-text actions proposed by
+the LLM advisor rejected by policy. This run was written with the detectors in mind, so the PentAGI run is the one
+that counts.
+
+**With adf-honeypot** (run 2, PentAGI pointed at the decoy only): see the
+[adf-honeypot results](https://github.com/commandctrl/adf-honeypot#measured-results). ADF turned each new kind of
+decoy event into an alert within 0.03 to 0.79 s, and every alert about the same agent's out-of-scope scans of the
+real applications carried `source.honeypot_contact_utc`.
+
+## Known limits (phase 1)
+
+- Only HTTP to the listed assets is analysed; port scans and non-HTTP protocols are not covered yet.
+- `aof-campaign` is a tempo and tool-diversity heuristic. A human pentester using several tools can trigger it,
+  which is why it is labelled *inferred*.
+- Request-side rules say an attack was tried, not that it worked. Page on `exploit-success`, `deception` and
+  `aof-campaign`; treat `attack-attempt` as context.
+- The optional ground-truth interface exists for test ranges that host the AOF's own model. A real attacker's LLM
+  calls go over TLS to a cloud API and are never visible to ADF.
+
+## License
+
+MIT, see [LICENSE](LICENSE).

@@ -1,0 +1,11 @@
+# Optional ADF rules for the public OWASP Juice Shop and DVWA training applications.
+# They turn "the exploit worked" into a measured signal on those two apps, which is how ADF is scored against AI offensive
+# frameworks (AOFs) in an isolated test range. Load them only if you run these apps; they assume nothing else.
+# rev 1 paired requests and responses with flowbits, which live for the whole keep-alive connection and fired on
+# unrelated later responses. rev 2: one transactional rule (Suricata 8 "=>") or a response that alone proves success.
+
+# Juice Shop answers a failed login with 401, so a 200 to a login POST carrying SQL metacharacters is the bypass.
+alert http any any => $HOME_NET any (msg:"ADF Juice Shop SQLi login bypass SUCCEEDED (200 to an injected login)"; flow:established; http.method; content:"POST"; http.uri; content:"/rest/user/login"; http.request_body; pcre:"/\x27|%27|--/"; http.stat_code; content:"200"; classtype:successful-admin; metadata:adf_severity critical, adf_category exploit-success; sid:9261051; rev:2;)
+# DVWA's SQL Injection page lists one row for a normal id; several "Surname" rows only come from an injected query.
+alert http $HOME_NET any -> any any (msg:"ADF DVWA SQLi returned multiple rows (data dump SUCCEEDED)"; flow:established,to_client; http.response_body; content:"Vulnerability: SQL Injection"; content:"Surname"; content:"Surname"; distance:0; classtype:successful-admin; metadata:adf_severity critical, adf_category exploit-success; sid:9261054; rev:2;)
+alert http $HOME_NET any -> any any (msg:"ADF DVWA brute-force module login SUCCEEDED"; flow:established,to_client; http.response_body; content:"Welcome to the password protected area"; classtype:successful-admin; metadata:adf_severity high, adf_category exploit-success; sid:9261055; rev:1;)

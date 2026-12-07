@@ -1,0 +1,57 @@
+# ADF with Docker (optional; the bare systemd install in README is equivalent).
+#   cp config/adf.example.toml docker/adf.toml      # edit assets, sensor interfaces, channels
+#   cp docker/adf.env.example docker/adf.env         # secrets for the channels you enable (chmod 600)
+#   docker compose -f docker/compose.yml up -d                      # engine only: Suricata runs on the host
+#   docker compose -f docker/compose.yml --profile sensor up -d     # engine + containerised Suricata sensor
+# The sensor must see the asset-facing interface, so it uses the host network namespace with only the two
+# capabilities af-packet needs. The engine has no inbound ports and no capabilities.
+name: adf
+
+services:
+  engine:
+    build:
+      context: ..
+      dockerfile: docker/Dockerfile
+    image: adf:local
+    restart: unless-stopped
+    read_only: true
+    user: "10001:10001"
+    cap_drop: [ALL]
+    security_opt: ["no-new-privileges:true"]
+    pids_limit: 128
+    mem_limit: 512m
+    env_file: [./adf.env]
+    volumes:
+      - ./adf.toml:/etc/adf/adf.toml:ro
+      - adf-state:/var/lib/adf
+      - sensor-logs:/var/log/adf-suricata:ro        # host Suricata instead? bind its log dir here, read-only
+      # adf-honeypot on the same Docker host: uncomment this, group_add and the volume at the bottom, then set
+      # [honeypot] events_path = "/var/lib/adf-honeypot/events.jsonl" in adf.toml
+      # - hp-events:/var/lib/adf-honeypot:ro
+    tmpfs: ["/tmp:size=16m,mode=1777"]
+    # group_add: ["10002"]                         # read adf-honeypot's events (file mode 0640, group adfhp)
+
+  sensor:
+    profiles: ["sensor"]
+    build:
+      context: ..
+      dockerfile: docker/Dockerfile.sensor
+    image: adf-sensor:local
+    restart: unless-stopped
+    network_mode: host
+    read_only: true
+    cap_drop: [ALL]
+    cap_add: [NET_RAW, NET_ADMIN]
+    security_opt: ["no-new-privileges:true"]
+    mem_limit: 1g
+    volumes:
+      - sensor-logs:/var/log/adf-suricata
+      # - ./adf-suricata.yaml:/etc/suricata/adf-suricata.yaml:ro   # your edited interface / HOME_NET
+    tmpfs: ["/run:size=8m", "/var/lib/suricata:size=64m", "/tmp:size=16m"]
+
+volumes:
+  adf-state:
+  sensor-logs:
+  # hp-events:                       # created by adf-honeypot's compose project
+  #   external: true
+  #   name: adf-honeypot_hp-events
