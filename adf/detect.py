@@ -36,7 +36,7 @@ TOOLS = [
 ]
 _TOOLS = [(n, re.compile(p, re.I), o) for n, p, o in TOOLS]
 HP_SCHEMA = "adfhp.event/v1"
-ATTACK_CATEGORIES = {"attack-attempt", "vuln-confirmed", "exploit-success", "ioc-match"}
+ATTACK_CATEGORIES = {"attack-attempt", "vuln-confirmed", "exploit-success", "ioc-match", "canary"}
 
 RECOMMENDED = {
     "exploit-success": ["Treat {asset} as compromised: preserve logs/snapshot before changing anything",
@@ -45,6 +45,11 @@ RECOMMENDED = {
     "vuln-confirmed": ["Response shows an injectable/error condition: verify and fix the endpoint",
                        "Watch {src} for follow-up exploitation"],
     "ioc-match": ["Known IOC observed: isolate the sending host and hunt for related activity"],
+    "canary": ["A credential that exists only in the decoy was sent to {asset} from {src}: an intruder who read the decoy "
+               "is moving laterally - contain {src} and review {asset} around this time",
+               "The canary itself is fake (nothing to rotate); rotate any REAL secrets kept where the decoy's copy sits "
+               "(.env files, backups, config repos)",
+               "If issued_to differs from {src}, the stolen data moved to other infrastructure: treat both as hostile"],
     "deception": ["{src} touched a decoy: nobody legitimate uses it - review everything {src} did on real assets",
                   "If a honeytoken was used, the source read decoy secrets: treat it as an active intruder"],
     "aof-campaign": ["Automated multi-tool activity: confirm {src} is not an authorised test",
@@ -133,6 +138,7 @@ class Detector:
         self.new_sources: list = []
         self._seen_sources: set = set()
         self.hp_sources: dict = {}           # source ip -> first honeypot contact (UTC)
+        self.canary_issued: dict = {}        # (decoy sensor, canary slot) -> first visitor that received it
 
     # ---- routing -------------------------------------------------------------------------------------------
     def classify(self, ev: dict) -> str:
@@ -196,6 +202,10 @@ class Detector:
         if et not in ("alert", "http") or self.classify(ev) != "asset":
             return []
         asset, src = self._orient(ev)
+        if asset is None and et == "alert" and _first(((ev.get("alert") or {}).get("metadata") or {}).get("adf_category"), "") == "canary":
+            # a decoy credential used against ANY host behind the sensor matters, listed asset or not
+            dst = clip(ev.get("dest_ip"), 45)
+            asset, src = Asset(f"host:{dst}", dst, ()), ev.get("src_ip")
         if asset is None or not src:
             return []
         ts = parse_ts(ev.get("timestamp"))
@@ -229,10 +239,26 @@ class Detector:
         tr.exploit_success |= cat == "exploit-success"
         self._push(tr.campaign, (t, cat in ATTACK_CATEGORIES, None))
         msg = clip(a.get("signature") or f"sid {sid}", 160)
-        return [Finding(key=f"sig:{sid}:{src}:{asset.name}", category=cat, severity=sev, title=msg, basis="measured",
+        feats = self._canary_features(meta, src, ts) if cat == "canary" else {}
+        title = msg
+        if feats.get("issued_to"):
+            title = clip(f"{msg} - read from the decoy by {feats['issued_to']}", 200)
+        return [Finding(key=f"sig:{sid}:{src}:{asset.name}", category=cat, severity=sev, title=title, basis="measured",
                         asset=self._asset_info(asset), source=self.source_info(src), first_utc=iso(ts), last_utc=iso(ts),
                         detections=[{"rule": f"suricata:{sid}", "msg": msg, "count": 1}],
-                        evidence=[self._evidence(ev, ts)], recommended=self._rec(cat, asset, src))]
+                        evidence=[self._evidence(ev, ts)], recommended=self._rec(cat, asset, src), features=feats)]
+
+    def _canary_features(self, meta: dict, src: str, ts) -> dict:
+        """Who read this canary on the decoy (from adf-honeypot events), and whether it came back from elsewhere."""
+        sensor, slot = clip(_first(meta.get("adf_canary_sensor"), ""), 60), clip(_first(meta.get("adf_canary_slot"), ""), 20)
+        f = {"canary_sensor": sensor, "canary_slot": slot, "canary_kind": clip(_first(meta.get("adf_canary_kind"), ""), 40)}
+        rec = self.canary_issued.get((sensor, slot))
+        if rec:
+            f.update({"issued_to": rec["ip"], "issued_utc": rec["utc"], "token_transfer": rec["ip"] != src,
+                      "seconds_since_issue": round(ts.timestamp() - parse_ts(rec["utc"].replace("Z", "+0000")).timestamp(), 1)})
+        else:
+            f["issued_to"] = None   # no matching decoy event seen by this ADF (other decoy, or before ADF started)
+        return f
 
     def _on_http(self, ev, ts, t, tr, src, asset) -> list:
         h = ev.get("http") or {}
@@ -319,6 +345,10 @@ class Detector:
         ts = parse_ts(ev["utc"].replace("Z", "+0000") if isinstance(ev.get("utc"), str) else "")
         self.hp_sources.setdefault(ip, iso(ts))
         sensor = clip(ev.get("sensor"), 60) or "honeypot"
+        slot = (ev.get("detail") or {}).get("canary_slot") if isinstance(ev.get("detail"), dict) else None
+        if isinstance(slot, int) and not isinstance(slot, bool) and len(self.canary_issued) < 100000:
+            # first visitor that received this canary slot (same sanitising as `adfhp canary-rules` metadata)
+            self.canary_issued.setdefault((re.sub(r"[^A-Za-z0-9_.-]", "_", sensor)[:40], str(slot)), {"ip": ip, "utc": iso(ts)})
         h = ev.get("http") if isinstance(ev.get("http"), dict) else {}
         evidence = {k: v for k, v in {"utc": iso(ts), "method": clip(h.get("method"), 10), "uri": clip(h.get("path"), 240),
                                       "status": h.get("status") if isinstance(h.get("status"), int) else None,

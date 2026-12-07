@@ -18,6 +18,7 @@ rule-files:
   - adf-web.rules
   # - adf-testrange.rules    # only if you run OWASP Juice Shop / DVWA as test targets
   # - local-iocs.rules       # your own IOCs (see local-iocs.rules.example)
+  # - adf-canaries.rules     # adf-honeypot canaries: `adfhp canary-rules > adf-canaries.rules`
 
 outputs:
   - eve-log:

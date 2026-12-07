@@ -64,6 +64,7 @@
             <thead><tr><th>Category</th><th>From</th><th>Basis</th></tr></thead>
             <tbody>
               <tr><td class="v bad">exploit-success</td><td>Response-side rules: <code>/etc/passwd</code> in a body, <code>uid=&hellip;gid=</code> output, a null-byte request answered with a non-HTML 200; test-range rules for login bypass and SQL row dumps</td><td>measured</td></tr>
+              <tr><td class="v bad">canary</td><td>A credential that exists only in the decoy, used against any of your hosts: lateral movement, with the visitor that read the decoy named</td><td>measured</td></tr>
               <tr><td class="v bad">deception</td><td>adf-honeypot: decoy secrets read, honeytokens used, fake exploits, LLM breadcrumbs followed</td><td>measured / inferred</td></tr>
               <tr><td class="v bad">ioc-match</td><td>Your own IOC rules</td><td>measured</td></tr>
               <tr><td class="v warn">aof-campaign</td><td>Episodes separated by think-time pauses, several tools, repeated attack signals</td><td>inferred</td></tr>

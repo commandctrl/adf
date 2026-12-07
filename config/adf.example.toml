@@ -64,7 +64,7 @@ send_advisory_updates = false    # true = a second "update" message per high/cri
 # ---------------------------------------------------------------------------------------------------------------------
 # Notification channels. Each has: name, type, enabled, min_severity, optional categories = [...],
 # optional alert_types = ["new","update","reminder"], timeout_s, retries.
-# Categories: exploit-success, vuln-confirmed, ioc-match, deception, aof-campaign, attack-attempt, recon, tool-fingerprint.
+# Categories: exploit-success, canary, vuln-confirmed, ioc-match, deception, aof-campaign, attack-attempt, recon, tool-fingerprint.
 
 [[notify]]
 name = "audit-file"

@@ -27,6 +27,7 @@ adf-honeypot ----events.jsonl------>      |                         ^           
 | `exploit-success` | Response-side rules: `/etc/passwd` in a body, `uid=…gid=` command output, a null-byte request answered with a non-HTML 200, and (test-range rules) login bypass and SQL row dumps | measured |
 | `vuln-confirmed` | SQL error strings leaked in responses | measured |
 | `ioc-match` | Your own IOC rules (`rules/local-iocs.rules.example`) | measured |
+| `canary` | A credential that exists only in adf-honeypot's decoy, seen in traffic to any of your hosts (rules from `adfhp canary-rules`); names the visitor that read the decoy | measured |
 | `deception` | adf-honeypot events: decoy secrets read, honeytokens used, fake exploits, LLM breadcrumbs followed | measured / inferred |
 | `aof-campaign` | Episodes of activity separated by pauses ("think time"), several tools, repeated attack signals | **inferred** |
 | `attack-attempt` | Request-side rules: SQLi, XSS, traversal, null byte, command injection, JNDI, template injection | measured |

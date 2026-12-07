@@ -519,6 +519,43 @@ class HoneypotInputTests(unittest.TestCase):
             alerts = [json.loads(x) for x in out.read_text().splitlines()]
             self.assertEqual([(a["category"], a["severity"]) for a in alerts], [("deception", "critical")])
 
+def canary_ev(sec, src, dst, slot, port=389, sensor="decoy-1", kind="pw"):
+    """What `adfhp canary-rules` produces in eve.json when a decoy credential crosses the sensor."""
+    return {"timestamp": ts(sec), "event_type": "alert", "in_iface": "eth1", "src_ip": src, "src_port": 40000,
+            "dest_ip": dst, "dest_port": port, "proto": "TCP",
+            "alert": {"signature_id": 9262000 + 2 * slot,
+                      "signature": f"ADF canary from decoy {sensor} used: reports service password (slot {slot})",
+                      "metadata": {"adf_severity": ["critical"], "adf_category": ["canary"], "adf_canary_slot": [str(slot)],
+                                   "adf_canary_kind": [kind], "adf_canary_sensor": [sensor]}}}
+
+
+class CanaryTests(unittest.TestCase):
+    def test_hit_on_unlisted_host_is_attributed_to_the_decoy_reader(self):
+        d = Detector(test_cfg())
+        d.feed_honeypot(hp_ev(0, OTHER, kind="recon-bait", sev="medium", basis="measured", path="/.env", canary_slot=17))
+        f = [x for x in d.feed(canary_ev(60, "198.51.100.77", "192.0.2.99", 17)) if x.category == "canary"][0]
+        self.assertEqual((f.severity, f.basis, f.asset["name"]), ("critical", "measured", "host:192.0.2.99"))
+        self.assertEqual((f.features["issued_to"], f.features["token_transfer"], f.features["seconds_since_issue"]),
+                         (OTHER, True, 60.0))
+        self.assertIn(f"read from the decoy by {OTHER}", f.title)
+        self.assertTrue(any("moving laterally" in r for r in f.recommended))
+
+    def test_hit_on_listed_asset_same_reader(self):
+        d = Detector(test_cfg())
+        d.feed_honeypot(hp_ev(0, OTHER, kind="recon-bait", sev="medium", basis="measured", path="/.env", canary_slot=3))
+        f = [x for x in d.feed(canary_ev(5, OTHER, APP[0], 3, port=APP[1])) if x.category == "canary"][0]
+        self.assertEqual((f.asset["name"], f.features["token_transfer"]), ("app-a", False))
+
+    def test_unknown_slot_is_still_critical(self):
+        f = Detector(test_cfg()).feed(canary_ev(0, OTHER, "192.0.2.99", 5))[0]
+        self.assertEqual((f.category, f.severity, f.features["issued_to"]), ("canary", "critical", None))
+
+    def test_bogus_slot_types_are_ignored(self):
+        d = Detector(test_cfg())
+        d.feed_honeypot(hp_ev(0, OTHER, kind="recon-bait", canary_slot=True))
+        d.feed_honeypot(hp_ev(0, OTHER, kind="recon-bait", canary_slot="7"))
+        self.assertEqual(d.canary_issued, {})
+
 
 if __name__ == "__main__":
     unittest.main()
