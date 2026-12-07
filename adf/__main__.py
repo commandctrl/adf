@@ -1,11 +1,16 @@
 """ADF command line.
 
-  adf run          -c CONFIG [--from-start]          follow Suricata eve.json (+ honeypot events) and notify
+  adf run          -c CONFIG [--from-start] [--resume]  follow eve.json, honeypot events and access logs; notify
+                                                      (--resume: restore checkpoint.json: state + read positions)
   adf check-config -c CONFIG                          validate; list channels and placeholder status (never values)
   adf test-notify  -c CONFIG [--channel NAME]         send a synthetic test alert through ready channels
-  adf replay       -c CONFIG FILE [--no-notify]       process a saved eve.json / honeypot JSONL with event-time clock
+  adf replay       -c CONFIG FILE [--no-notify] [--access-log NAME]
+                                                      process a saved eve.json / honeypot JSONL / access log
+                                                      (event-time clock)
   adf score        -c CONFIG --since UTC [--until UTC] time-to-detect + alert mix for one test run
   adf sink         --out PATH [--port 9099]           loopback webhook receiver for tests
+  adf eval         [-c CONFIG] [CORPUS.jsonl ...]       precision / recall on labelled replay corpora
+                                                      (default: corpus/*.jsonl with corpus/corpus.toml)
 """
 from __future__ import annotations
 
@@ -16,6 +21,7 @@ import os
 import signal
 import sys
 import threading
+from pathlib import Path
 
 from . import __version__
 from .config import ConfigError, load
@@ -24,6 +30,7 @@ from .model import iso, parse_ts, utcnow
 from .notify import build_channels
 from .policy import Decision
 from .score import score
+from .accesslog import Normalizer
 from .sources import EveFollower, Merged, replay
 
 
@@ -46,6 +53,8 @@ def cmd_check(cfg, args):
     channels, report = build_channels(cfg)
     print(json.dumps({"version": __version__, "assets": cfg.get("asset", []), "source_labels": len(cfg.get("source_label", [])),
                       "sensor": cfg["sensor"], "eve_path": cfg["engine"]["eve_path"], "honeypot": cfg["honeypot"],
+                      "access_logs": [{k: al.get(k) for k in ("name", "format", "asset", "path")} for al in cfg.get("access_log", [])],
+                      "heartbeat_s": cfg["engine"]["heartbeat_s"], "resume": cfg["engine"]["resume"],
                       "llm": {k: cfg["llm"].get(k) for k in ("enabled", "model", "url", "min_severity")},
                       "policy": cfg["policy"], "channels": report}, indent=1))
     return 0 if all(not r["status"].startswith("error") for r in report) else 2
@@ -75,12 +84,24 @@ def cmd_test_notify(cfg, args):
     return rc
 
 
+def _normalizer(cfg, name):
+    spec = next((a for a in cfg.get("access_log", []) if a["name"] == name), None)
+    if spec is None:
+        raise ConfigError(f"no [[access_log]] named {name!r}")
+    asset = next(a for a in cfg.get("asset", []) if a["name"] == spec["asset"])
+    return spec, Normalizer(spec, asset)
+
+
 def cmd_replay(cfg, args):
     channels, report = ([], []) if args.no_notify else build_channels(cfg)
     clock = EventClock()
     eng = Engine(cfg, channels, advisor=None if args.no_notify else _advisor(cfg), clock=clock, sync=True)
     n = 0
-    for ev in replay(args.eve):
+    parse, transform = "json", None
+    if args.access_log:
+        spec, transform = _normalizer(cfg, args.access_log)
+        parse = "text"
+    for ev in replay(args.eve, parse, transform):
         ts = ev.get("timestamp") or (ev["utc"].replace("Z", "+0000") if isinstance(ev.get("utc"), str) else None)
         clock.now = parse_ts(ts)
         eng.stats["events"] += 1
@@ -95,14 +116,30 @@ def cmd_run(cfg, args):
     channels, report = build_channels(cfg)
     for r in report:
         logging.getLogger("adf").info("channel %s (%s): %s", r["name"], r["type"], r["status"])
-    follower = EveFollower(cfg["engine"]["eve_path"], from_start=args.from_start or cfg["engine"]["start_at"] == "begin")
+    eng = Engine(cfg, channels, advisor=_advisor(cfg))
+    cp = eng.load_checkpoint() if (args.resume or cfg["engine"].get("resume")) else None
+    pos = (cp or {}).get("positions", {})
+    followers = {}
+    if cfg["engine"].get("eve_path"):
+        followers["eve"] = EveFollower(cfg["engine"]["eve_path"], from_start=args.from_start or cfg["engine"]["start_at"] == "begin",
+                                       resume=pos.get("eve"))
     hp = cfg["honeypot"]
     if hp.get("events_path"):
-        follower = Merged(follower, EveFollower(hp["events_path"], from_start=args.from_start or hp.get("start_at") == "begin"))
+        followers["honeypot"] = EveFollower(hp["events_path"], from_start=args.from_start or hp.get("start_at") == "begin",
+                                            resume=pos.get("honeypot"))
+    for al in cfg.get("access_log", []):
+        _, norm = _normalizer(cfg, al["name"])
+        followers[f"access:{al['name']}"] = EveFollower(al["path"], parse="text", transform=norm,
+                                                         from_start=args.from_start or al.get("start_at") == "begin",
+                                                         resume=pos.get(f"access:{al['name']}"))
+    if not followers:
+        print("nothing to read: set [engine] eve_path, [honeypot] events_path or an [[access_log]]", file=sys.stderr)
+        return 2
+    eng.followers = followers
+    merged = Merged(*followers.values())
     for sig in (signal.SIGTERM, signal.SIGINT):
-        signal.signal(sig, lambda *_: follower.stop())
-    eng = Engine(cfg, channels, advisor=_advisor(cfg))
-    eng.run(follower, report)
+        signal.signal(sig, lambda *_: merged.stop())
+    eng.run(merged, report)
     return 0
 
 
@@ -110,6 +147,18 @@ def cmd_score(cfg, args):
     res = score(cfg["engine"]["state_dir"], args.since, args.until)
     print(json.dumps(res, indent=1))
     return 0
+
+
+def cmd_eval(args):
+    from .evaluate import default_corpus, evaluate
+    root = Path(__file__).resolve().parents[1]
+    cfg = load(args.config or str(root / "corpus" / "corpus.toml"))
+    res = evaluate(cfg, args.files or default_corpus())
+    print(json.dumps(res if args.json else {k: v for k, v in res.items() if k != "results"}, indent=1))
+    bad = [r["scenario"] for r in res["results"] if not r["ok"]]
+    if bad:
+        print("scenarios not as labelled: " + ", ".join(bad), file=sys.stderr)
+    return 1 if bad else 0
 
 
 def cmd_sink(args):
@@ -134,14 +183,20 @@ def main(argv=None) -> int:
         p.add_argument("-c", "--config", required=True)
         if name == "run":
             p.add_argument("--from-start", action="store_true")
+            p.add_argument("--resume", action="store_true")
         if name == "test-notify":
             p.add_argument("--channel")
         if name == "replay":
             p.add_argument("eve")
             p.add_argument("--no-notify", action="store_true")
+            p.add_argument("--access-log", metavar="NAME", help="read FILE as the [[access_log]] NAME's format")
         if name == "score":
             p.add_argument("--since", required=True)
             p.add_argument("--until")
+    e = sub.add_parser("eval")
+    e.add_argument("-c", "--config")
+    e.add_argument("files", nargs="*")
+    e.add_argument("--json", action="store_true", help="include per-scenario results")
     s = sub.add_parser("sink")
     s.add_argument("--bind", default="127.0.0.1")
     s.add_argument("--port", type=int, default=9099)
@@ -150,6 +205,8 @@ def main(argv=None) -> int:
     args = ap.parse_args(argv)
     if args.cmd == "sink":
         return cmd_sink(args)
+    if args.cmd == "eval":
+        return cmd_eval(args)
     try:
         cfg = load(args.config)
     except (OSError, ConfigError, ValueError) as e:

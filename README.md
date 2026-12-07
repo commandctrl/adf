@@ -11,13 +11,15 @@ notifies, and a human decides.
 Its sibling project, [adf-honeypot](https://github.com/commandctrl/adf-honeypot), is a decoy built for the same
 attackers; ADF turns its events into alerts too.
 
-Python 3.11+ standard library only. Sensor: Suricata 8 (`eve.json`).
+Python 3.11+ standard library only. Inputs: Suricata 8 (`eve.json`), reverse-proxy / gateway access logs (nginx,
+Envoy, AWS ALB; decrypted traffic Suricata cannot see behind TLS) and adf-honeypot events.
 
 ```mermaid
 flowchart LR
     S["Suricata 8 sensor<br/>passive, in front of assets"] -- eve.json --> D
+    A["Proxy / gateway logs<br/>nginx, Envoy, ALB"] -- access logs --> D
     H["adf-honeypot<br/>decoy + canaries"] -- events --> D
-    D["Detectors<br/>success vs attempt rules<br/>tool fingerprints, recon<br/>AOF campaign tempo<br/>deception, canaries"] -- findings --> P
+    D["Detectors<br/>success vs attempt rules<br/>auth abuse, fingerprints, recon<br/>AOF campaign tempo<br/>deception, canaries"] -- findings --> P
     P["Policy engine<br/>notify only (phase 1)<br/>dedupe, rate caps<br/>kill switch<br/>audit log"] -- alerts --> C
     C["IR channels<br/>webhook, Slack, Teams, email<br/>PagerDuty, syslog<br/>Jira, ServiceNow, command"]
     L["LLM advisor (optional)<br/>output treated as untrusted"] -. proposals only .-> P
@@ -37,10 +39,26 @@ severity, add actions or send anything itself.
 | `ioc-match` | Your own IOC rules (`rules/local-iocs.rules.example`) | measured |
 | `canary` | A credential that exists only in adf-honeypot's decoy, seen in traffic to any of your hosts (rules from `adfhp canary-rules`); names the visitor that read the decoy | measured |
 | `deception` | adf-honeypot events: decoy secrets read, honeytokens used, fake exploits, LLM breadcrumbs followed | measured / inferred |
-| `aof-campaign` | Episodes of activity separated by pauses ("think time"), several tools, repeated attack signals | **inferred** |
+| `aof-campaign` | Episodes of activity separated by pauses ("think time"), several tools (user agents or TLS fingerprints), repeated attack signals; a single-tool variant catches one tool driven in many episodes. Every campaign carries a 0-1 `confidence` and its parts | **inferred** |
+| `auth-abuse` | Login and token endpoints: credential guessing, password spraying (usernames read from request bodies), one account failing from many sources, a success after failures | measured |
+| `sensor-health` | No sensor records (Suricata's periodic stats count) for `heartbeat_s`: a dead or blind sensor otherwise looks like a quiet network | measured |
 | `attack-attempt` | Request-side rules: SQLi, XSS, traversal, null byte, command injection, JNDI, template injection | measured |
 | `recon` | Many requests to many distinct paths in a short window | measured counts |
-| `tool-fingerprint` | Offensive or scripted-client user agents (sqlmap, nikto, nuclei, gobuster, ffuf, nmap NSE, ...) | measured |
+| `tool-fingerprint` | Offensive or scripted-client user agents (sqlmap, nikto, nuclei, gobuster, ffuf, nmap NSE, ...), and a browser user agent sent without any browser headers (spoofed UA) | measured |
+
+Beyond the user agent, which any tool can fake: TLS fingerprints (JA4/JA3 from Suricata) count toward tool diversity,
+request header-name order is fingerprinted (values are never kept), and recon findings carry path entropy and request
+tempo. Sources are the real client: behind a load balancer or reverse proxy listed in `trusted_proxies`, the
+rightmost untrusted `X-Forwarded-For` hop (anything further left was written by the client and can be forged).
+
+## Operations
+
+- **Restarts lose nothing:** `resume = true` (or `adf run --resume`) restores `checkpoint.json` (written every
+  `status_every_s`): open campaigns, dedupe state and each input's read position. A rotated file is read from its
+  start rather than skipped.
+- **Evidence is redacted:** passwords, tokens, cookies, API keys and credentials in URLs are masked before an alert is
+  built (`redact_evidence`); a channel with `include_evidence = false` gets alerts without request evidence at all.
+- **Honeypot input is schema-checked** against the versioned `adfhp.event/v1` schema shared with adf-honeypot.
 
 ## Policy guarantees (`adf/policy.py`)
 
@@ -116,12 +134,26 @@ must see the asset-facing interface) with only `NET_RAW` and `NET_ADMIN`.
 ```
 python3 -m adf check-config -c /etc/adf/adf.toml
 python3 -m adf test-notify  -c /etc/adf/adf.toml [--channel NAME]
-python3 -m adf run          -c /etc/adf/adf.toml
-python3 -m adf replay       -c CONFIG saved-eve.json [--no-notify]
+python3 -m adf run          -c /etc/adf/adf.toml [--resume]
+python3 -m adf replay       -c CONFIG saved-eve.json [--no-notify] [--access-log NAME]
 python3 -m adf score        -c CONFIG --since 2026-12-07T08:00:00Z [--until ...]
 python3 -m adf sink         --out /var/lib/adf/sink.jsonl       # loopback webhook receiver for tests
+python3 -m adf eval                                           # precision / recall on the labelled corpus
 python3 -I -m unittest discover -s tests -t .                   # tests
+python3 tools/rule_tests.py --image adf-sensor:local            # rule regression: one pcap per case
 ```
+
+## Testing
+
+- **Unit and offline integration tests** (`tests/`), including prompt-injection containment, redaction, auth abuse,
+  checkpoint/restore and every access-log format.
+- **Rule regression** (`tools/rule_tests.py`): one synthetic pcap per case, replayed through the shipped Suricata 8
+  image. Every success rule has a positive case, and the false-positive patterns found against real AOFs have
+  negative cases. 14 of 14 pass.
+- **Labelled corpus** (`corpus/`, `adf eval`): benign and attack scenarios with expected categories; reports
+  precision, recall and the benign false-alarm rate. The corpus is synthetic and was written alongside the detectors,
+  so it guards against regressions; it is not evidence of real-world accuracy (see the measured lab results below).
+- **CI** (`.github/workflows/ci.yml`) runs all three plus both image builds on every push.
 
 ## Measured results
 
@@ -165,9 +197,29 @@ that counts.
 decoy event into an alert within 0.03 to 0.79 s, and every alert about the same agent's out-of-scope scans of the
 real applications carried `source.honeypot_contact_utc`.
 
+**Lab controls for the newer detectors** (real DVWA / Juice Shop traffic through Suricata 8.0.3):
+
+| Control | ADF |
+|---|---|
+| 12 wrong DVWA passwords, then the right one | `auth-abuse` credential guessing (medium) at the 10th failure, username `admin` read from the form body; "login succeeded after 12 failures" (high) on the correct one |
+| 6 Juice Shop logins with different emails | `auth-abuse` password spraying (high) at 5 usernames, read from the JSON bodies |
+| Suricata stopped for 172 s | `sensor-health` (high) after 134 s of silence; "resumed" (low) once the restarted sensor wrote its first record |
+| ADF restarted mid-activity | resumed from its checkpoint: 2 live tracks and 9 open findings restored |
+| One browser-like visitor for 6.9 min (49 requests, a mistyped login, normal searches and queries) | 0 notifications, 0 findings of any kind. One visitor is a sanity check, not a false-positive rate |
+
+**Stronger models.** Two larger open-weight "thinking" models did worse inside the same AOF harness: `gemma4` 31B
+looped on fingerprinting, and `qwen3.8` 27B ran 0 commands until its context was raised from 8k to 32k. With 32k it
+stayed in scope; ADF flagged its scan tempo as an AOF-like campaign (high) 181 s after the run started and alerted on
+its first decoy contact 0.39 s after the event.
+
 ## Known limits (phase 1)
 
-- Only HTTP to the listed assets is analysed; port scans and non-HTTP protocols are not covered yet.
+- Only HTTP is analysed (from Suricata or access logs); port scans and non-HTTP protocols are not covered yet.
+- Auth-abuse outcomes come from status codes and redirects. A form that answers a failed login with `200` and an
+  HTML error page is counted as neither success nor failure.
+- Header-order and spoofed-UA checks need Suricata's `dump-all-headers: request`, which also puts cookie and
+  Authorization values into `eve.json`; it is off in the shipped config. JA4 needs TLS traffic in front of the sensor
+  and has not been measured in our test range yet.
 - `aof-campaign` is a tempo and tool-diversity heuristic. A human pentester using several tools can trigger it,
   which is why it is labelled *inferred*.
 - Request-side rules say an attack was tried, not that it worked. Page on `exploit-success`, `deception` and

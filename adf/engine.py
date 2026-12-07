@@ -10,10 +10,11 @@ import time
 import urllib.error
 from collections import Counter
 from concurrent.futures import ThreadPoolExecutor
+from datetime import datetime
 from pathlib import Path
 
 from . import __version__
-from .detect import Detector
+from .detect import RECOMMENDED, Detector
 from .model import Finding, clip, iso, sev_rank, utcnow
 from .policy import Decision, Policy
 
@@ -66,6 +67,11 @@ class Engine:
         self.llm_updates = bool(llm.get("send_advisory_updates", False))   # off: one message per finding
         self.llm_q: queue.Queue = queue.Queue(maxsize=int(llm.get("queue_max", 20)))
         self.stats: Counter = Counter()
+        self.followers: dict = {}            # name -> follower (positions are checkpointed)
+        self.heartbeat_s = float(cfg["engine"].get("heartbeat_s", 0) or 0)
+        self.sensor_last = time.monotonic()  # last record from the Suricata sensor (stats events count)
+        self.sensor_silent = False
+        self.started = time.monotonic()
         if advisor and not sync:
             threading.Thread(target=self._llm_worker, daemon=True, name="llm-advisor").start()
 
@@ -105,6 +111,8 @@ class Engine:
         for ch in self.channels:
             if not ch.accepts(alert) or (not outbound and not ch.local):
                 continue
+            if not ch.include_evidence and alert.get("evidence"):
+                alert = {**alert, "evidence": [], "evidence_withheld": len(alert["evidence"])}
             if self.sync:
                 self._deliver(ch, alert)
             else:
@@ -162,6 +170,10 @@ class Engine:
     # ---- loop ----------------------------------------------------------------------------------------------------
     def process(self, ev: dict) -> list:
         kind = self.detector.classify(ev)
+        if kind != "honeypot" and not str(ev.get("in_iface", "")).startswith("accesslog:"):
+            self._sensor_alive()
+        if kind == "stats":
+            return []
         if kind == "groundtruth":
             self.gt.write(self.detector.groundtruth_record(ev))
             return []
@@ -175,10 +187,69 @@ class Engine:
         self.detector.new_sources.clear()
         return [a for a in alerts if a]
 
+    # ---- sensor heartbeat ------------------------------------------------------------------------------------
+    def _health(self, key, sev, title, feats) -> Finding:
+        now = iso(self.clock())
+        return Finding(key=key, category="sensor-health", severity=sev, title=title, basis="measured",
+                       asset={"name": "sensor", "ip": "-", "ports": []}, source={"ip": "-", "label": "adf"},
+                       first_utc=now, last_utc=now, detections=[{"rule": "adf:heartbeat", "msg": title, "count": 1}],
+                       recommended=list(RECOMMENDED["sensor-health"]),
+                       features=feats)
+
+    def _sensor_alive(self) -> None:
+        now = time.monotonic()
+        if self.sensor_silent:
+            self.sensor_silent = False
+            self.consider(self._health("sensor:recovered", "low", f"Sensor events resumed after {int(now - self.sensor_last)} s of silence",
+                                       {"silent_s": int(now - self.sensor_last)}))
+        self.sensor_last = now
+
+    def check_heartbeat(self) -> None:
+        """A dead or blind sensor looks exactly like a quiet network. Suricata's periodic stats records (enabled in
+        the shipped adf-suricata.yaml) keep the heartbeat alive even when there is no traffic."""
+        if self.heartbeat_s <= 0 or not self.cfg["engine"].get("eve_path"):
+            return
+        now = time.monotonic()
+        silent = now - self.sensor_last
+        if silent >= self.heartbeat_s and now - self.started >= self.heartbeat_s:
+            self.sensor_silent = True
+            self.consider(self._health("sensor:silent", "high", f"No sensor events for {int(silent)} s: Suricata may be down or blind",
+                                       {"silent_s": int(silent), "threshold_s": self.heartbeat_s}))
+
+    # ---- checkpoint ---------------------------------------------------------------------------------------------
+    def checkpoint(self) -> dict:
+        return {"version": 1, "utc": iso(self.clock()), "adf": __version__,
+                "positions": {n: f.pos for n, f in self.followers.items() if getattr(f, "pos", None)},
+                "detector": self.detector.export_state(), "policy": self.policy.export_state(),
+                "findings": {k: {"finding": fd.snapshot(), "seen": iso(seen)} for k, (fd, seen) in list(self.findings.items())[-20000:]}}
+
+    def save_checkpoint(self) -> None:
+        tmp = self.state / "checkpoint.json.tmp"
+        tmp.write_text(json.dumps(self.checkpoint(), separators=(",", ":")), encoding="utf-8")
+        tmp.replace(self.state / "checkpoint.json")
+
+    def load_checkpoint(self) -> dict | None:
+        p = self.state / "checkpoint.json"
+        try:
+            cp = json.loads(p.read_text(encoding="utf-8"))
+        except (OSError, ValueError):
+            return None
+        if cp.get("version") != 1:
+            return None
+        self.detector.import_state(cp.get("detector") or {})
+        self.policy.import_state(cp.get("policy") or {})
+        for k, v in (cp.get("findings") or {}).items():
+            self.findings[k] = [Finding(**v["finding"]), datetime.fromisoformat(v["seen"].replace("Z", "+00:00"))]
+        self.audit.write({"utc": iso(self.clock()), "event": "resumed", "checkpoint_utc": cp.get("utc"),
+                          "tracks": len(self.detector.tracks), "open_findings": len(self.findings)})
+        return cp
+
     def status(self, report=None) -> dict:
         return {"utc": iso(self.clock()), "version": __version__, "stats": dict(self.stats),
                 "kill_switch": self.policy.killed(), "channels": report or [ch.name for ch in self.channels],
-                "llm": getattr(self.advisor, "model", None), "llm_queue": self.llm_q.qsize()}
+                "llm": getattr(self.advisor, "model", None), "llm_queue": self.llm_q.qsize(),
+                "sensor_silent": self.sensor_silent, "honeypot_events_rejected": self.detector.hp_rejected,
+                "inputs": {n: {"bad_lines": getattr(f, "bad_lines", 0)} for n, f in self.followers.items()}}
 
     def _housekeeping(self, report):
         now = self.clock()
@@ -189,6 +260,9 @@ class Engine:
         tmp = self.state / "status.json.tmp"
         tmp.write_text(json.dumps(self.status(report), indent=1), encoding="utf-8")
         tmp.replace(self.state / "status.json")
+        if self.followers:
+            self.check_heartbeat()
+            self.save_checkpoint()
 
     def run(self, events, report=None) -> None:
         self.audit.write({"utc": iso(self.clock()), "event": "start", "version": __version__, "channels": report,

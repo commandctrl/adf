@@ -44,6 +44,8 @@ class Channel:
         self.alert_types = set(spec.get("alert_types", self.default_alert_types))
         self.timeout = float(spec.get("timeout_s", 10))
         self.retries = int(spec.get("retries", 2))
+        # false = this channel gets the alert without its evidence (request lines/bodies), e.g. a wide chat channel
+        self.include_evidence = bool(spec.get("include_evidence", True))
 
     def accepts(self, alert: dict) -> bool:
         if alert.get("category") == "test":

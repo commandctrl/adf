@@ -1,0 +1,24 @@
+name: ci
+on:
+  push:
+    branches: [main]
+  pull_request:
+permissions:
+  contents: read
+jobs:
+  test:
+    runs-on: ubuntu-24.04
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1  # v7.0.1
+        with:
+          persist-credentials: false
+      - name: Unit and offline integration tests (runner Python)
+        run: python3 -I -m unittest discover -s tests -t .
+      - name: Labelled corpus - every scenario as labelled, no benign false alarms
+        run: python3 -E -s -m adf eval
+      - name: Engine image (builds only if the tests pass on Python 3.13)
+        run: docker build -f docker/Dockerfile -t adf:ci .
+      - name: Sensor image (builds only if Suricata 8 loads the shipped config and rules)
+        run: docker build -f docker/Dockerfile.sensor -t adf-sensor:local .
+      - name: Rule regression - one synthetic pcap per case, must fire / must stay silent
+        run: python3 tools/rule_tests.py --image adf-sensor:local

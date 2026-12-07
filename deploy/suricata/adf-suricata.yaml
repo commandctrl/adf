@@ -26,6 +26,12 @@ outputs:
       filetype: regular
       filename: eve.json
       community-id: yes
+      # X-Forwarded-For as an extra "xff" field: ADF believes it only for peers in [sensor] trusted_proxies
+      xff:
+        enabled: yes
+        mode: extra-data
+        deployment: reverse
+        header: X-Forwarded-For
       types:
         - alert:
             payload: no
@@ -35,6 +41,15 @@ outputs:
             tagged-packets: no
         - http:
             extended: yes
+            # Header-order fingerprints and spoofed-UA detection need the request header NAMES. This dumps names AND
+            # values (cookies, Authorization) into eve.json; ADF keeps names only, but protect eve.json accordingly.
+            # dump-all-headers: request
+        - tls:
+            extended: yes            # includes ja3/ja4 when enabled below: a spoofed User-Agent keeps its TLS stack
+        - stats:                     # periodic records = sensor heartbeat for ADF ([engine] heartbeat_s)
+            totals: yes
+            threads: no
+            deltas: no
   - stats:
       enabled: no
 
@@ -73,6 +88,10 @@ stream:
     memcap: 256mb
     depth: 4mb
 
+stats:
+  enabled: yes
+  interval: 60
+
 app-layer:
   protocols:
     http:
@@ -92,6 +111,8 @@ app-layer:
           double-decode-query: no
     tls:
       enabled: yes
+      ja3-fingerprints: yes
+      ja4-fingerprints: yes
 
 host-mode: auto
 runmode: workers

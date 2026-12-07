@@ -1,0 +1,20 @@
+# Configuration for `adf eval` on the synthetic corpus (documentation addresses). Detection settings are the shipped
+# defaults; only the asset and the sensor interface are fixed so the corpus is portable.
+[engine]
+state_dir = "/tmp/adf-eval"
+eve_path = ""
+heartbeat_s = 0
+
+[sensor]
+asset_ifaces = ["eth1"]
+
+[[asset]]
+name = "app"
+ip = "192.0.2.10"
+ports = [80]
+
+[policy]
+min_severity = "low"
+max_alerts_per_hour = 100000
+max_critical_per_hour = 100000
+kill_switch_file = ""

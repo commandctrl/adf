@@ -6,6 +6,7 @@ FROM python:3.13-slim@sha256:168d3a5d10f2152f8e8d77b6843ac82c22a846cfefeef7afdf9
 WORKDIR /opt/adf
 COPY adf/ adf/
 COPY config/ config/
+COPY corpus/ corpus/
 COPY tests/ tests/
 # the image only builds if the unit + offline integration tests pass on this exact interpreter
 RUN python -I -m unittest discover -s tests -t . && touch /opt/adf/.tests-passed
@@ -22,6 +23,7 @@ RUN groupadd --system --gid 10001 adf \
 WORKDIR /opt/adf
 COPY --from=test /opt/adf/.tests-passed /opt/adf/.tests-passed
 COPY adf/ adf/
+COPY corpus/ corpus/
 COPY config/adf.example.toml config/adf.example.toml
 ENV PYTHONDONTWRITEBYTECODE=1 PYTHONUNBUFFERED=1
 USER 10001:10001

@@ -12,7 +12,8 @@ from dataclasses import asdict, dataclass, field
 from datetime import datetime, timezone
 
 SEVERITIES = ("info", "low", "medium", "high", "critical")
-CATEGORIES = ("exploit-success", "canary", "vuln-confirmed", "ioc-match", "deception", "aof-campaign", "attack-attempt", "recon",
+CATEGORIES = ("exploit-success", "canary", "vuln-confirmed", "ioc-match", "deception", "aof-campaign", "auth-abuse",
+              "sensor-health", "attack-attempt", "recon", "auth-context",
               "tool-fingerprint", "test")
 
 

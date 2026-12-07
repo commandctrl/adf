@@ -12,8 +12,9 @@ from __future__ import annotations
 import os
 from collections import deque
 from dataclasses import dataclass
+from datetime import datetime
 
-from .model import SEVERITIES, Finding, clip, new_alert_id, sev_rank, utcnow
+from .model import SEVERITIES, Finding, clip, iso, new_alert_id, sev_rank, utcnow
 
 PHASE1_ACTIONS = frozenset({"notify"})
 
@@ -85,6 +86,22 @@ class Policy:
         if not outbound:
             reason += "; kill switch active - local channels only"
         return Decision("notify", reason, alert_type, st["id"], outbound, sup)
+
+    # ---- checkpoint / restore --------------------------------------------------------------------------------
+    def export_state(self) -> dict:
+        return {"open": {k: {"id": v["id"], "severity": v["severity"], "last_seen": iso(v["last_seen"]),
+                             "last_sent": iso(v["last_sent"]) if v["last_sent"] else None}
+                         for k, v in list(self._open.items())[-20000:]},
+                "sent": [[iso(t), s] for t, s in self._sent], "suppressed": self._suppressed}
+
+    def import_state(self, st: dict) -> None:
+        def dt(v):
+            return datetime.fromisoformat(v.replace("Z", "+00:00")) if v else None
+        for k, v in (st.get("open") or {}).items():
+            self._open[k] = {"id": v["id"], "severity": v["severity"], "last_seen": dt(v["last_seen"]),
+                             "last_sent": dt(v.get("last_sent"))}
+        self._sent = deque((dt(t), s) for t, s in st.get("sent", []))
+        self._suppressed = int(st.get("suppressed", 0))
 
     def validate_proposal(self, f: Finding, proposal) -> tuple:
         """LLM output -> (accepted fields, rejected reasons). Never raises on malformed input."""

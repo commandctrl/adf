@@ -1,5 +1,9 @@
-"""JSONL readers (Suricata eve.json, adf-honeypot events): follow (tail -F semantics, survives rotation and
-truncation), merge several followers, and replay."""
+"""Line readers: Suricata eve.json, adf-honeypot events and proxy/gateway access logs.
+
+Followers have tail -F semantics (survive rotation and truncation), report their read position so the engine can
+checkpoint it (`run --resume`), and can be merged. Access-log lines are normalised by adf.accesslog into the same
+record shape the detectors read from Suricata.
+"""
 from __future__ import annotations
 
 import json
@@ -10,15 +14,44 @@ MAX_LINE = 4 * 1024 * 1024
 
 
 class EveFollower:
-    """Yields parsed eve records; yields None when idle so the caller can run timers."""
+    """Yields parsed records (parse="json": dicts; parse="text": str lines); yields None when idle so the caller can
+    run timers. `resume={"inode": .., "offset": ..}` continues where a checkpoint left off if the file is the same
+    one (same inode, not shorter); otherwise the file is read from the start so nothing is skipped."""
 
-    def __init__(self, path: str, from_start: bool = False, poll: float = 0.5):
-        self.path, self.from_start, self.poll = path, from_start, poll
+    def __init__(self, path: str, from_start: bool = False, poll: float = 0.5, parse: str = "json", resume=None,
+                 transform=None):
+        self.path, self.from_start, self.poll, self.parse = path, from_start, poll, parse
+        self.resume, self.transform = resume, transform
         self.stopped = False
         self.bad_lines = 0
+        self.pos = None                       # {"inode", "offset"} just after the last complete line handed out
+        self.last_record = 0.0                # monotonic time of the last record (sensor heartbeat)
 
     def stop(self):
         self.stopped = True
+
+    def _open_position(self, f, ino) -> None:
+        r = self.resume
+        if r:
+            self.resume = None
+            try:
+                size = os.fstat(f.fileno()).st_size
+                if int(r.get("inode", -1)) == ino and 0 <= int(r.get("offset", -1)) <= size:
+                    f.seek(int(r["offset"]))
+                return                        # resumed - or a different/shorter file: read it from the start
+            except (TypeError, ValueError, OSError):
+                return
+        if not self.from_start:
+            f.seek(0, os.SEEK_END)
+
+    def _decode(self, line: bytes):
+        if self.parse == "text":
+            rec = line.decode("utf-8", "replace").rstrip("\r\n")
+        else:
+            rec = json.loads(line)
+            if not isinstance(rec, dict):
+                return None
+        return self.transform(rec) if self.transform else rec
 
     def __iter__(self):
         f, ino, buf, first_open = None, None, b"", True
@@ -28,9 +61,9 @@ class EveFollower:
                     try:
                         f = open(self.path, "rb")
                         ino = os.fstat(f.fileno()).st_ino
-                        if first_open and not self.from_start:
-                            f.seek(0, os.SEEK_END)
-                        first_open = False  # after rotation, read the new file from its start
+                        if first_open:
+                            self._open_position(f, ino)
+                        first_open = False    # after rotation, read the new file from its start
                     except FileNotFoundError:
                         yield None
                         time.sleep(self.poll)
@@ -43,12 +76,17 @@ class EveFollower:
                             buf, self.bad_lines = b"", self.bad_lines + 1
                         continue
                     line, buf = buf + line, b""
+                    self.pos = {"inode": ino, "offset": f.tell()}
                     try:
-                        rec = json.loads(line)
-                        if isinstance(rec, dict):
-                            yield rec
+                        rec = self._decode(line)
                     except ValueError:
                         self.bad_lines += 1
+                        continue
+                    if rec is None:
+                        self.bad_lines += 1
+                        continue
+                    self.last_record = time.monotonic()
+                    yield rec
                     continue
                 try:
                     st = os.stat(self.path)
@@ -65,13 +103,15 @@ class EveFollower:
                 f.close()
 
 
-def replay(path: str):
+def replay(path: str, parse: str = "json", transform=None):
     with open(path, "rb") as f:
         for line in f:
             try:
-                rec = json.loads(line)
+                rec = line.decode("utf-8", "replace").rstrip("\r\n") if parse == "text" else json.loads(line)
             except ValueError:
                 continue
+            if transform:
+                rec = transform(rec)
             if isinstance(rec, dict):
                 yield rec
 

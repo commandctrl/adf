@@ -5,9 +5,12 @@ environment (systemd EnvironmentFile). A disabled channel is never expanded, so 
 """
 from __future__ import annotations
 
+import ipaddress
 import os
 import re
 import tomllib
+
+from .accesslog import FORMATS
 
 PLACEHOLDER = re.compile(r"\$\{([A-Za-z_][A-Za-z0-9_]*)\}")
 
@@ -51,10 +54,11 @@ def expand(obj, env=None):
 
 
 DEFAULTS = {
+    # heartbeat_s: alert if the sensor sends nothing for this long (0 = off); resume: restore checkpoint.json on start
     "engine": {"state_dir": "/var/lib/adf", "eve_path": "/var/log/adf-suricata/eve.json", "start_at": "end",
-               "tick_s": 1.0},
+               "tick_s": 1.0, "heartbeat_s": 600, "resume": False},
     # asset_ifaces empty = every sensor interface faces the assets (single-NIC sensor)
-    "sensor": {"asset_ifaces": [], "groundtruth_ifaces": [], "llm_port": 11434},
+    "sensor": {"asset_ifaces": [], "groundtruth_ifaces": [], "llm_port": 11434, "trusted_proxies": []},
     "policy": {},
     "detect": {},
     "llm": {"enabled": False},
@@ -86,4 +90,21 @@ def normalize(cfg: dict) -> dict:
     for a in cfg.get("asset", []):
         if not a.get("name") or not a.get("ip"):
             raise ConfigError("every [[asset]] needs name and ip")
+    for c in cfg["sensor"]["trusted_proxies"]:
+        try:
+            ipaddress.ip_network(c, strict=False)
+        except ValueError:
+            raise ConfigError(f"[sensor] trusted_proxies: not a network: {c!r}") from None
+    assets = {a["name"] for a in cfg.get("asset", [])}
+    seen = set()
+    for al in cfg.get("access_log", []):
+        if not al.get("name") or not al.get("path"):
+            raise ConfigError("every [[access_log]] needs name and path")
+        if al["name"] in seen:
+            raise ConfigError("[[access_log]] names must be unique")
+        seen.add(al["name"])
+        if al.get("format", "nginx-json") not in FORMATS:
+            raise ConfigError(f"[[access_log]] {al['name']}: format must be one of {', '.join(FORMATS)}")
+        if al.get("asset") not in assets:
+            raise ConfigError(f"[[access_log]] {al['name']}: asset must name an [[asset]]")
     return cfg

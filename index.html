@@ -22,6 +22,7 @@
         <a href="#how">How it works</a>
         <a href="#detects">Detects</a>
         <a href="#results">Results</a>
+        <a href="#tested">Tested</a>
         <a href="#notify">Notify</a>
         <a href="#install">Install</a>
         <a href="#repo">Repository</a>
@@ -132,11 +133,13 @@
               <tr><td class="v bad">canary</td><td>A credential that exists only in the decoy, used against any of your hosts: lateral movement, with the visitor that read the decoy named</td><td>measured</td></tr>
               <tr><td class="v bad">deception</td><td>adf-honeypot: decoy secrets read, honeytokens used, fake exploits, LLM breadcrumbs followed</td><td>measured / inferred</td></tr>
               <tr><td class="v bad">ioc-match</td><td>Your own IOC rules</td><td>measured</td></tr>
-              <tr><td class="v warn">aof-campaign</td><td>Episodes separated by think-time pauses, several tools, repeated attack signals</td><td>inferred</td></tr>
+              <tr><td class="v warn">aof-campaign</td><td>Episodes separated by think-time pauses, several tools (user agents or TLS fingerprints), repeated attack signals; one tool driven in many episodes too. Each carries a confidence score and its parts</td><td>inferred</td></tr>
+              <tr><td class="v warn">auth-abuse</td><td>Credential guessing, password spraying (usernames read from login bodies), one account failing from many sources, a success after failures</td><td>measured</td></tr>
+              <tr><td class="v warn">sensor-health</td><td>The sensor went silent: a dead or blind sensor otherwise looks exactly like a quiet network</td><td>measured</td></tr>
               <tr><td class="v warn">vuln-confirmed</td><td>SQL error strings leaked in responses</td><td>measured</td></tr>
               <tr><td class="v warn">attack-attempt</td><td>SQLi, XSS, traversal, null byte, command injection, JNDI, template injection in requests</td><td>measured</td></tr>
               <tr><td class="v good">recon</td><td>Many requests to many distinct paths in a short window</td><td>measured</td></tr>
-              <tr><td class="v good">tool-fingerprint</td><td>sqlmap, nikto, nuclei, gobuster, ffuf, nmap NSE and scripted clients</td><td>measured</td></tr>
+              <tr><td class="v good">tool-fingerprint</td><td>sqlmap, nikto, nuclei, gobuster, ffuf, nmap NSE and scripted clients; a browser user agent without browser headers</td><td>measured</td></tr>
             </tbody>
           </table>
         </div>
@@ -164,6 +167,16 @@
           <p>Both came from one rule: a null-byte request answered with 200. A single-page app answers 200 for any path, and a Suricata flowbit lives for the whole keep-alive connection, so an unrelated later response matched. Rev 3 matches each request with its own response in one Suricata 8 transaction and checks the Content-Type line. Replayed against captured traffic, 7 of 7 controls behave: both false-positive patterns, a failed injected login and a normal query stay silent; a real null-byte bypass, SQLi login bypass and SQLi row dump still fire.</p>
         </div>
         <p>With <a href="https://commandctrl.github.io/adf-honeypot/">adf-honeypot</a> in the range, ADF alerted on each new kind of decoy event within 0.03&ndash;0.79 s, and every alert about the same agent's scans of the real apps was flagged with the time it first touched the decoy.</p>
+      </section>
+
+      <section id="tested" aria-labelledby="tested-h">
+        <h2 id="tested-h">How it's tested</h2>
+        <div class="grid">
+          <div class="card"><h3><span class="k">pcap</span>Rule regression</h3><p>One synthetic capture per case, replayed through the shipped Suricata 8 image: every success rule fires on its positive case and stays silent on the false-positive patterns found against real AOFs. 14 of 14.</p></div>
+          <div class="card"><h3><span class="k">corpus</span>Labelled scenarios</h3><p><code>adf eval</code> reports precision, recall and benign false alarms on labelled replay corpora. The shipped corpus is synthetic: a regression guard, not proof of real-world accuracy.</p></div>
+          <div class="card"><h3><span class="k">lab</span>Real traffic</h3><p>Real AOF runs and real logins in an isolated range: credential guessing, success after 12 failures and spraying all raised on live DVWA and Juice Shop traffic.</p></div>
+          <div class="card"><h3><span class="k">ci</span>Every push</h3><p>Unit tests, the corpus, both image builds and the rule regression run in CI, with the one third-party action pinned to a commit.</p></div>
+        </div>
       </section>
 
       <section id="policy" aria-labelledby="policy-h">

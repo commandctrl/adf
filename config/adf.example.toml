@@ -7,12 +7,18 @@
 state_dir = "/var/lib/adf"                       # decisions.jsonl (audit), groundtruth.jsonl, status.json
 eve_path = "/var/log/adf-suricata/eve.json"
 start_at = "end"                                 # "end" = only new traffic; "begin" = process the whole file
-status_every_s = 15
+status_every_s = 15                              # status.json + checkpoint.json are written this often
+heartbeat_s = 600                                # alert (sensor-health, high) if the sensor is silent this long; 0 = off
+resume = true                                    # on start, restore checkpoint.json: open campaigns, dedupe state and
+                                                 # read positions survive a restart (same as `adf run --resume`)
 
 [sensor]
 asset_ifaces = []                                # interfaces in front of the assets; [] = every interface (single-NIC sensor)
 groundtruth_ifaces = []                          # test ranges only: where the AOF's own LLM traffic is visible (scoring, never detection)
 llm_port = 11434
+trusted_proxies = []                             # e.g. ["10.0.0.0/24"]: load balancers / reverse proxies in front of
+                                                 # the assets. Only for these peers is X-Forwarded-For believed, and
+                                                 # only its rightmost untrusted hop becomes the source.
 
 # Protected assets. Only traffic to/from these ip:port pairs is analysed.
 [[asset]]
@@ -24,6 +30,17 @@ ports = [443]
 [[source_label]]
 cidr = "10.0.50.0/24"
 label = "authorised-scanner-range"
+
+# Reverse-proxy / gateway access logs (optional, repeatable): decrypted traffic Suricata cannot see behind TLS.
+# Each line becomes an HTTP record for `asset`: fingerprints, recon, campaigns and auth abuse apply; signature rules
+# (attempt / success) still need Suricata. format: nginx-json | envoy-json | alb | json (with `fields`).
+# [[access_log]]
+# name = "edge"
+# path = "/var/log/nginx/access.json"
+# format = "nginx-json"
+# asset = "web-app"
+# start_at = "end"
+# fields = { user = "remote_user" }        # override or add field names (dotted keys reach into nested JSON)
 
 # adf-honeypot input (optional). Every decoy contact becomes a "deception" finding; a source that touched the decoy is
 # flagged on its findings against real assets (source.honeypot_contact_utc). ADF's user needs read access (group adfhp).
@@ -43,6 +60,7 @@ llm_max_severity_raise = 1      # an LLM may never lower severity; may raise by 
 
 [detect]
 include_response_excerpt = false   # true puts 160 chars of the response (e.g. leaked file content) into alerts
+redact_evidence = true             # mask passwords, tokens, cookies, API keys in evidence (false only in a test range)
 recon_window_s = 60
 recon_min_requests = 60
 recon_min_distinct_paths = 40
@@ -50,7 +68,16 @@ campaign_window_s = 900
 campaign_episode_gap_s = 8       # pause that separates two activity episodes (LLM "think time")
 campaign_min_episodes = 3
 campaign_min_attack_episodes = 2
-campaign_min_tools = 2
+campaign_min_tools = 2             # distinct clients: user-agent tools or TLS fingerprints (JA4/JA3)
+campaign_adaptive_gap = true       # machine-fast sources: the gap tightens toward campaign_gap_min_s
+campaign_gap_min_s = 4
+campaign_single_tool_min_episodes = 5   # one tool driven in this many episodes still counts (lower confidence)
+auth_window_s = 300                # auth abuse on login/token endpoints (status codes; usernames from rule 9261040)
+auth_min_failures = 10             # credential guessing from one source
+auth_min_usernames = 5             # password spraying: usernames from one source
+auth_min_sources = 5               # one username failing from this many sources
+auth_success_after_failures = 5    # a success after this many failures from the same source
+# auth_paths = "(?i)(/login|/signin|/oauth2?/token|/protocol/openid-connect/token)"   # override the default regex
 
 [llm]
 enabled = false                  # optional triage advisor: proposes summary/severity; the policy decides
@@ -63,8 +90,10 @@ send_advisory_updates = false    # true = a second "update" message per high/cri
 
 # ---------------------------------------------------------------------------------------------------------------------
 # Notification channels. Each has: name, type, enabled, min_severity, optional categories = [...],
-# optional alert_types = ["new","update","reminder"], timeout_s, retries.
-# Categories: exploit-success, canary, vuln-confirmed, ioc-match, deception, aof-campaign, attack-attempt, recon, tool-fingerprint.
+# optional alert_types = ["new","update","reminder"], timeout_s, retries, include_evidence (default true; false sends
+# the alert without its request evidence, e.g. to a wide chat channel).
+# Categories: exploit-success, canary, vuln-confirmed, ioc-match, deception, aof-campaign, auth-abuse, sensor-health,
+# attack-attempt, recon, tool-fingerprint.
 
 [[notify]]
 name = "audit-file"

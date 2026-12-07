@@ -556,6 +556,264 @@ class CanaryTests(unittest.TestCase):
         d.feed_honeypot(hp_ev(0, OTHER, kind="recon-bait", canary_slot="7"))
         self.assertEqual(d.canary_issued, {})
 
+# ---------------------------------------------------------------------------------------------------------------------
+PROXY = "192.0.2.250"
+
+
+def login_ev(sec, src, status, flow=1, tx=0, url="/rest/user/login", ctype="application/json", redirect=None, asset=APP):
+    ev = http_ev(sec, src, url=url, method="POST", status=status, ua="python-requests/2.32", asset=asset)
+    ev["flow_id"], ev["tx_id"] = flow, tx
+    ev["http"]["http_content_type"] = ctype
+    if redirect:
+        ev["http"]["redirect"] = redirect
+    return ev
+
+
+def auth_ctx_ev(sec, src, body, flow, tx=0, asset=APP):
+    ev = alert_ev(sec, src, 9261040, "info", "auth-context", url="/rest/user/login", ua="python-requests/2.32", asset=asset)
+    ev["flow_id"], ev["tx_id"] = flow, tx
+    ev["http"]["http_request_body_printable"] = body
+    return ev
+
+
+class ImprovementTests(unittest.TestCase):
+    def cfg(self, extra=""):
+        return loads(TEST_CFG + extra)
+
+    # -- redaction ----------------------------------------------------------------------------------------------
+    def test_evidence_is_redacted(self):
+        d = Detector(self.cfg())
+        ev = alert_ev(1, OTHER, 9261004, "medium", "attack-attempt", url="/login?token=abc123&q=1")
+        ev["http"]["http_request_body_printable"] = "username=admin&password=hunter2' OR 1=1--"
+        e = d.feed(ev)[0].evidence[0]
+        self.assertIn("password=[redacted]", e["request_body"])
+        self.assertIn("token=[redacted]", e["uri"])
+        self.assertNotIn("hunter2", json.dumps(e))
+        self.assertIn("username=admin", e["request_body"])
+
+    def test_channel_without_evidence(self):
+        with tempfile.TemporaryDirectory() as td:
+            full, bare = Path(td, "full.jsonl"), Path(td, "bare.jsonl")
+            eng = Engine(test_cfg(state_dir=td), [FileChannel("f", {"path": str(full)}),
+                                                  FileChannel("b", {"path": str(bare), "include_evidence": False})],
+                         clock=EventClock(), sync=True)
+            eng.process(alert_ev(1, OTHER, 9261052, "critical", "exploit-success", to_client=True))
+            self.assertTrue(json.loads(full.read_text().splitlines()[0])["evidence"])
+            b = json.loads(bare.read_text().splitlines()[0])
+            self.assertEqual((b["evidence"], b["evidence_withheld"]), ([], 1))
+
+    # -- real client behind a trusted proxy ------------------------------------------------------------------------
+    def test_xff_from_trusted_proxy_only(self):
+        d = Detector(self.cfg())
+        d.trusted = [__import__("ipaddress").ip_network(PROXY + "/32")]
+        ev = http_ev(0, PROXY, ua="sqlmap/1.9")
+        ev["xff"] = "198.51.100.66, 203.0.113.9"       # client-written hop on the left, proxy-appended on the right
+        f = d.feed(ev)[0]
+        self.assertEqual((f.source["ip"], f.source["via_proxy"]), ("203.0.113.9", PROXY))
+        forged = http_ev(0, "203.0.113.50", ua="nikto/2.5")
+        forged["xff"] = "198.51.100.1"                 # untrusted peer: header ignored
+        self.assertEqual(d.feed(forged)[0].source["ip"], "203.0.113.50")
+
+    def test_trusted_proxies_config_validated(self):
+        with self.assertRaises(ConfigError):
+            loads('[sensor]\ntrusted_proxies = ["not-a-net"]\n')
+
+    # -- auth abuse -----------------------------------------------------------------------------------------------
+    def test_guessing_then_success_after_failures(self):
+        d, out = Detector(self.cfg()), []
+        for i in range(10):
+            out += d.feed(login_ev(i, OTHER, 401, flow=i))
+        g = [f for f in out if f.key.startswith("auth:guessing")]
+        self.assertTrue(g and g[0].severity == "medium" and g[0].category == "auth-abuse")
+        s = [f for f in d.feed(login_ev(11, OTHER, 200, flow=99)) if f.key.startswith("auth:success-after")]
+        self.assertEqual((s[0].severity, s[0].features["prior_failures"]), ("high", 10))
+
+    def test_html_200_is_not_a_success_and_redirect_to_login_is_a_failure(self):
+        d, out = Detector(self.cfg()), []
+        for i in range(10):
+            out += d.feed(login_ev(i, OTHER, 302, flow=i, url="/login.php", ctype="text/html", redirect="login.php"))
+        self.assertTrue([f for f in out if f.key.startswith("auth:guessing")])
+        self.assertFalse([f for f in d.feed(login_ev(20, OTHER, 200, flow=50, url="/login.php", ctype="text/html"))
+                          if "success-after" in f.key])
+
+    def test_spraying_and_distributed_from_request_bodies(self):
+        d, out = Detector(self.cfg()), []
+        for i in range(5):                              # one source, five usernames
+            d.feed(auth_ctx_ev(i, OTHER, f"username=user{i}&password=Winter2026", flow=100 + i))
+            out += d.feed(login_ev(i + 0.1, OTHER, 401, flow=100 + i))
+        spray = [f for f in out if f.key.startswith("auth:spraying")]
+        self.assertTrue(spray and spray[0].features["distinct_usernames"] == 5)
+        self.assertNotIn("Winter2026", json.dumps([f.snapshot() for f in out]))
+        out = []
+        for i in range(5):                              # one username, five sources
+            src = f"203.0.113.{60 + i}"
+            d.feed(auth_ctx_ev(30 + i, src, '{"email":"cfo@example.org","password":"x"}', flow=200 + i))
+            out += d.feed(login_ev(30.1 + i, src, 401, flow=200 + i))
+        dist = [f for f in out if f.key.startswith("auth:distributed")]
+        self.assertEqual((dist[0].severity, dist[0].features["username"]), ("high", "cfo@example.org"))
+
+    # -- fingerprints beyond the UA ---------------------------------------------------------------------------------
+    def test_spoofed_browser_ua(self):
+        d = Detector(self.cfg())
+        ev = http_ev(0, OTHER, ua="Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 Chrome/142.0 Safari/537.36")
+        ev["http"]["request_headers"] = [{"name": "Host", "value": "x"}, {"name": "User-Agent", "value": "y"},
+                                         {"name": "Accept-Encoding", "value": "gzip"}, {"name": "Accept", "value": "*/*"}]
+        f = [x for x in d.feed(ev) if x.key.startswith("tool:spoofed-ua")]
+        self.assertTrue(f and "value" not in json.dumps(f[0].features))
+        real = http_ev(1, RANGE_A, ua="Mozilla/5.0 (X11; Linux x86_64) Firefox/140.0")
+        real["http"]["request_headers"] = [{"name": "Host"}, {"name": "User-Agent"}, {"name": "Accept-Language"},
+                                           {"name": "Sec-Fetch-Mode"}]
+        self.assertFalse([x for x in d.feed(real) if "spoofed" in x.key])
+
+    def test_tls_fingerprints_count_as_tool_diversity(self):
+        d, src, out = Detector(self.cfg()), "203.0.113.77", []
+        browser = "Mozilla/5.0 (Windows NT 10.0) Chrome/142.0"
+        for ep, ja4 in enumerate(["t13d1516h2_8daaf6152771_02713d6af862", "t13d301000_1d37bd780c83_d339722ca4af",
+                                  "t12d4605h1_2b8f2c3e5a71_0a1b2c3d4e5f"]):
+            base = ep * 40
+            tls = {"timestamp": ts(base), "event_type": "tls", "in_iface": "eth1", "src_ip": src, "src_port": 40000,
+                   "dest_ip": APP[0], "dest_port": APP[1], "tls": {"ja4": ja4}}
+            out += d.feed(tls)
+            out += d.feed(http_ev(base + 0.2, src, url=f"/p{ep}", ua=browser))
+            out += d.feed(alert_ev(base + 0.3, src, 9261003, "medium", "attack-attempt", ua=browser))
+        camp = [f for f in out if f.category == "aof-campaign"]
+        self.assertTrue(camp, "three TLS stacks behind one browser UA should count as several tools")
+        self.assertEqual(len(camp[-1].features["tls_fingerprints"]), 3)
+
+    # -- campaign tuning --------------------------------------------------------------------------------------------
+    def test_single_tool_campaign_variant(self):
+        d, src, out = Detector(self.cfg()), "203.0.113.88", []
+        for ep in range(6):
+            base = ep * 30
+            out += d.feed(http_ev(base, src, url=f"/s{ep}", ua="sqlmap/1.9"))
+            out += d.feed(alert_ev(base + 0.5, src, 9261003, "medium", "attack-attempt"))
+        camp = [f for f in out if f.category == "aof-campaign"]
+        self.assertTrue(camp)
+        c = camp[-1]
+        self.assertEqual((c.features["variant"], c.severity, c.basis), ("single-tool", "medium", "inferred"))
+        self.assertTrue(0 < c.features["confidence"] < 1)
+        self.assertIn("confidence", c.title)
+
+    def test_adaptive_gap_splits_a_fast_agents_short_think_pauses(self):
+        def run(adaptive):
+            d = Detector(self.cfg())
+            d.c_adaptive = adaptive
+            out, src = [], "203.0.113.99"
+            for ep in range(6):                      # bursts of 20 requests 50 ms apart, then a 6 s "think" pause
+                base = ep * 7.0
+                for i in range(20):
+                    out += d.feed(http_ev(base + i * 0.05, src, url=f"/b{ep}/{i}", ua="nikto/2.5" if ep % 2 else "sqlmap/1.9"))
+                out += d.feed(alert_ev(base + 0.5, src, 9261003, "medium", "attack-attempt"))
+            return [f for f in out if f.category == "aof-campaign"]
+        self.assertFalse(run(False), "fixed 8 s gap: 6 s pauses do not split, one long episode")
+        camp = run(True)
+        self.assertTrue(camp, "machine tempo tightens the gap to 4 s: six episodes")
+        self.assertEqual(camp[-1].features["episode_gap_s"], 4.0)
+
+    # -- sensor heartbeat -----------------------------------------------------------------------------------------
+    def test_heartbeat_silent_then_recovered(self):
+        import time as _t
+        with tempfile.TemporaryDirectory() as td:
+            out = Path(td, "a.jsonl")
+            cfg = test_cfg(state_dir=td)
+            cfg["engine"]["heartbeat_s"] = 1
+            eng = Engine(cfg, [FileChannel("f", {"path": str(out)})], clock=EventClock(), sync=True)
+            eng.started = eng.sensor_last = _t.monotonic() - 5
+            eng.check_heartbeat()
+            eng.process({"timestamp": ts(1), "event_type": "stats", "stats": {"uptime": 60}})
+            got = [(a["category"], a["severity"], a["title"].split(" ")[0]) for a in map(json.loads, out.read_text().splitlines())]
+            self.assertEqual(got, [("sensor-health", "high", "No"), ("sensor-health", "low", "Sensor")])
+
+    # -- checkpoint / resume --------------------------------------------------------------------------------------
+    def test_checkpoint_restores_tracks_and_dedupe(self):
+        with tempfile.TemporaryDirectory() as td:
+            cfg, src = test_cfg(state_dir=td), "198.51.100.9"
+            a = Engine(cfg, [], clock=EventClock(), sync=True)
+            for i in range(3):
+                a.process(http_ev(i * 0.3, src, ua="Mozilla/5.0 (compatible; Nmap Scripting Engine)"))
+            a.process(alert_ev(21, src, 9261003, "medium", "attack-attempt"))
+            a.save_checkpoint()
+            b = Engine(test_cfg(state_dir=td), [], clock=EventClock(), sync=True)
+            self.assertIsNotNone(b.load_checkpoint())
+            self.assertIn((src, "app-a"), b.detector.tracks)
+            b.clock.now = parse_ts(ts(50))
+            out = b.process(http_ev(50, src, ua="curl/8.11")) + b.process(alert_ev(50.5, src, 9261051, "critical", "exploit-success", to_client=True))
+            self.assertTrue([x for x in out if x["category"] == "aof-campaign"], "episodes before the restart still count")
+
+    def test_follower_resumes_at_offset_and_rereads_a_rotated_file(self):
+        with tempfile.TemporaryDirectory() as td:
+            p = Path(td, "eve.json")
+            p.write_text("".join(json.dumps({"n": i}) + chr(10) for i in range(4)))
+            f1 = EveFollower(str(p), from_start=True, poll=0.01)
+            it = iter(f1)
+            first = [next(it)["n"], next(it)["n"]]
+            pos = f1.pos
+            it.close()
+            f2, got = EveFollower(str(p), resume=pos, poll=0.01), []
+            for rec in f2:
+                if rec is None:
+                    break
+                got.append(rec["n"])
+            self.assertEqual((first, got), ([0, 1], [2, 3]))
+            f3, got3 = EveFollower(str(p), resume={"inode": -1, "offset": 999}, poll=0.01), []
+            for rec in f3:
+                if rec is None:
+                    break
+                got3.append(rec["n"])
+            self.assertEqual(got3, [0, 1, 2, 3])     # different file: read it all rather than skip anything
+
+    # -- access logs --------------------------------------------------------------------------------------------
+    def test_access_log_formats_normalise(self):
+        from adf.accesslog import Normalizer
+        asset = {"name": "app-a", "ip": APP[0], "ports": [APP[1]]}
+        ng = Normalizer({"name": "edge", "format": "nginx-json"}, asset)(json.dumps(
+            {"time_iso8601": "2026-12-07T07:00:01+00:00", "remote_addr": "203.0.113.5", "request_method": "POST",
+             "request_uri": "/login?next=/", "status": "401", "http_user_agent": "sqlmap/1.9", "http_x_forwarded_for": "198.51.100.2"}))
+        self.assertEqual((ng["src_ip"], ng["dest_port"], ng["http"]["status"], ng["xff"], ng["in_iface"]),
+                         ("203.0.113.5", APP[1], 401, "198.51.100.2", "accesslog:edge"))
+        ev = Normalizer({"name": "mesh", "format": "envoy-json"}, asset)(json.dumps(
+            {"start_time": "2026-12-07T07:00:02.123Z", "downstream_remote_address": "203.0.113.6:51515", "method": "GET",
+             "path": "/api/v1/users", "response_code": 200, "user_agent": "curl/8.11"}))
+        self.assertEqual((ev["src_ip"], ev["http"]["url"]), ("203.0.113.6", "/api/v1/users"))
+        alb = ('https 2026-12-07T07:00:03.000000Z app/edge/abc 203.0.113.7:4711 10.0.0.10:443 0.001 0.002 0.000 403 403 '
+               '120 300 "POST https://app.example.org:443/protocol/openid-connect/token HTTP/1.1" "python-requests/2.32" '
+               'ECDHE-RSA-AES128-GCM-SHA256 TLSv1.2 arn:aws:elasticloadbalancing:x "Root=1-x" "app.example.org" "-" 0')
+        ab = Normalizer({"name": "alb", "format": "alb"}, asset)(alb)
+        self.assertEqual((ab["src_ip"], ab["http"]["http_method"], ab["http"]["url"], ab["http"]["status"]),
+                         ("203.0.113.7", "POST", "/protocol/openid-connect/token", 403))
+        self.assertIsNone(Normalizer({"name": "x", "format": "nginx-json"}, asset)("not json"))
+        d = Detector(self.cfg())
+        self.assertEqual(d.classify(ng), "asset")
+        self.assertEqual(d.feed(ab)[0].category, "tool-fingerprint")
+
+    def test_access_log_config_validated(self):
+        with self.assertRaises(ConfigError):
+            loads(TEST_CFG + '[[access_log]]\nname = "edge"\npath = "/x"\nasset = "nope"\n')
+        with self.assertRaises(ConfigError):
+            loads(TEST_CFG + '[[access_log]]\nname = "edge"\npath = "/x"\nasset = "app-a"\nformat = "iis"\n')
+
+    # -- shared schema ----------------------------------------------------------------------------------------------
+    def test_honeypot_events_are_schema_checked(self):
+        from adf.schema import load_schema
+        self.assertEqual(load_schema()["properties"]["schema"]["const"], "adfhp.event/v1")
+        d = Detector(self.cfg())
+        bad = hp_ev(0, OTHER)
+        del bad["kind"]
+        self.assertEqual(d.feed_honeypot(bad), [])
+        bad2 = hp_ev(0, OTHER)
+        bad2["severity"] = "apocalyptic"
+        self.assertEqual(d.feed_honeypot(bad2), [])
+        self.assertEqual(d.hp_rejected, 2)
+        self.assertTrue(d.feed_honeypot(hp_ev(0, OTHER)))
+
+    # -- labelled corpus ---------------------------------------------------------------------------------------------
+    def test_synthetic_corpus_matches_labels(self):
+        from adf.evaluate import default_corpus, evaluate
+        res = evaluate(load(str(ROOT / "corpus" / "corpus.toml")), default_corpus())
+        self.assertGreaterEqual(res["scenarios"], 14)
+        self.assertEqual(res["benign_with_alerts"], 0)
+        self.assertEqual([r["scenario"] for r in res["results"] if not r["ok"]], [])
+
 
 if __name__ == "__main__":
     unittest.main()
