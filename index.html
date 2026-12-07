@@ -19,6 +19,7 @@
       <a class="logo" href="#main">adf<span>_</span></a>
       <nav aria-label="Sections">
         <a href="#why">Why</a>
+        <a href="#how">How it works</a>
         <a href="#detects">Detects</a>
         <a href="#results">Results</a>
         <a href="#notify">Notify</a>
@@ -54,6 +55,70 @@
           <li><span class="when">Success</span><span>A response proves it worked: a leaked file, command output, a login token, a row dump. That is what pages IR.</span></li>
           <li><span class="when later">Decoy</span><span>With adf-honeypot, the same agent chasing planted secrets and breadcrumbs becomes a high-confidence alert too.</span></li>
         </ol>
+      </section>
+
+      <section id="how" aria-labelledby="how-h">
+        <h2 id="how-h">How it works</h2>
+        <p class="section-lead">Two inputs, one decision point. Detectors turn sensor and decoy events into findings; only the deterministic policy engine decides what reaches IR.</p>
+        <figure class="diagram">
+          <svg viewBox="0 30 960 264" role="img" aria-label="Suricata and adf-honeypot events flow into ADF's detectors, which produce findings for the policy engine; only the policy engine sends alerts to IR channels, and the optional LLM advisor can only send it proposals.">
+            <defs>
+              <marker id="dg-arrow" viewBox="0 0 10 10" refX="9" refY="5" markerWidth="7" markerHeight="7" orient="auto-start-reverse">
+                <path class="dg-head" d="M0,0 L10,5 L0,10 z"/>
+              </marker>
+            </defs>
+
+            <!-- inputs -->
+            <rect class="dg-box" x="16" y="40" width="170" height="64" rx="10"/>
+            <text class="dg-title" x="101" y="67" text-anchor="middle">Suricata 8 sensor</text>
+            <text class="dg-sub" x="101" y="88" text-anchor="middle">passive, in front of assets</text>
+            <rect class="dg-box" x="16" y="136" width="170" height="64" rx="10"/>
+            <text class="dg-title" x="101" y="163" text-anchor="middle">adf-honeypot</text>
+            <text class="dg-sub" x="101" y="184" text-anchor="middle">decoy + canaries</text>
+
+            <!-- detectors -->
+            <rect class="dg-box" x="262" y="40" width="180" height="160" rx="10"/>
+            <text class="dg-title" x="352" y="67" text-anchor="middle">Detectors</text>
+            <text class="dg-sub" x="352" y="96" text-anchor="middle">success vs attempt rules</text>
+            <text class="dg-sub" x="352" y="118" text-anchor="middle">tool fingerprints, recon</text>
+            <text class="dg-sub" x="352" y="140" text-anchor="middle">AOF campaign tempo</text>
+            <text class="dg-sub" x="352" y="162" text-anchor="middle">deception, canaries</text>
+
+            <!-- policy: the only decision point -->
+            <rect class="dg-box dg-key" x="518" y="40" width="180" height="160" rx="10"/>
+            <text class="dg-title" x="608" y="67" text-anchor="middle">Policy engine</text>
+            <text class="dg-sub" x="608" y="96" text-anchor="middle">notify only (phase 1)</text>
+            <text class="dg-sub" x="608" y="118" text-anchor="middle">dedupe, rate caps</text>
+            <text class="dg-sub" x="608" y="140" text-anchor="middle">kill switch</text>
+            <text class="dg-sub" x="608" y="162" text-anchor="middle">audit log of every decision</text>
+
+            <!-- channels -->
+            <rect class="dg-box" x="774" y="40" width="170" height="160" rx="10"/>
+            <text class="dg-title" x="859" y="67" text-anchor="middle">IR channels</text>
+            <text class="dg-sub" x="859" y="96" text-anchor="middle">webhook (HMAC)</text>
+            <text class="dg-sub" x="859" y="118" text-anchor="middle">Slack, Teams, email</text>
+            <text class="dg-sub" x="859" y="140" text-anchor="middle">PagerDuty, syslog</text>
+            <text class="dg-sub" x="859" y="162" text-anchor="middle">Jira, ServiceNow, command</text>
+
+            <!-- LLM advisor -->
+            <rect class="dg-box" x="518" y="236" width="180" height="48" rx="10"/>
+            <text class="dg-title" x="608" y="257" text-anchor="middle">LLM advisor (optional)</text>
+            <text class="dg-sub" x="608" y="275" text-anchor="middle">output treated as untrusted</text>
+
+            <!-- flows -->
+            <line class="dg-line" x1="186" y1="72" x2="258" y2="72" marker-end="url(#dg-arrow)"/>
+            <text class="dg-label" x="222" y="64" text-anchor="middle">eve.json</text>
+            <line class="dg-line" x1="186" y1="168" x2="258" y2="168" marker-end="url(#dg-arrow)"/>
+            <text class="dg-label" x="222" y="160" text-anchor="middle">events</text>
+            <line class="dg-line" x1="442" y1="120" x2="514" y2="120" marker-end="url(#dg-arrow)"/>
+            <text class="dg-label" x="478" y="112" text-anchor="middle">findings</text>
+            <line class="dg-line" x1="698" y1="120" x2="770" y2="120" marker-end="url(#dg-arrow)"/>
+            <text class="dg-label" x="734" y="112" text-anchor="middle">alerts</text>
+            <line class="dg-line dg-dash" x1="608" y1="236" x2="608" y2="204" marker-end="url(#dg-arrow)"/>
+            <text class="dg-label" x="618" y="224">proposals only</text>
+          </svg>
+          <figcaption>Every alert passes the policy engine. The LLM advisor may summarise and raise severity by one level; it cannot lower severity, add actions or send anything itself.</figcaption>
+        </figure>
       </section>
 
       <section id="detects" aria-labelledby="detects-h">

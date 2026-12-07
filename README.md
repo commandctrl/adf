@@ -13,12 +13,20 @@ attackers; ADF turns its events into alerts too.
 
 Python 3.11+ standard library only. Sensor: Suricata 8 (`eve.json`).
 
+```mermaid
+flowchart LR
+    S["Suricata 8 sensor<br/>passive, in front of assets"] -- eve.json --> D
+    H["adf-honeypot<br/>decoy + canaries"] -- events --> D
+    D["Detectors<br/>success vs attempt rules<br/>tool fingerprints, recon<br/>AOF campaign tempo<br/>deception, canaries"] -- findings --> P
+    P["Policy engine<br/>notify only (phase 1)<br/>dedupe, rate caps<br/>kill switch<br/>audit log"] -- alerts --> C
+    C["IR channels<br/>webhook, Slack, Teams, email<br/>PagerDuty, syslog<br/>Jira, ServiceNow, command"]
+    L["LLM advisor (optional)<br/>output treated as untrusted"] -. proposals only .-> P
+    classDef key stroke:#2f9e57,stroke-width:2px
+    class P key
 ```
-Suricata (asset-facing) --eve.json-->  detectors --findings--> policy engine --decisions--> channels
-adf-honeypot ----events.jsonl------>      |                         ^                  (file, webhook, Slack, Teams,
-                                          |   LLM advisor (opt.) ---+ proposals only     email, PagerDuty, syslog,
-                                          |                                              Jira, ServiceNow, command)
-```
+
+Every alert passes the policy engine. The LLM advisor may summarise and raise severity by one level; it cannot lower
+severity, add actions or send anything itself.
 
 ## What it detects
 

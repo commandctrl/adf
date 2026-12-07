@@ -171,3 +171,16 @@ footer { border-top: 1px solid var(--line); padding: 2rem 0 3rem; font-size: 0.8
 footer .wrap { display: flex; flex-wrap: wrap; justify-content: space-between; gap: 1rem; }
 
 @media (prefers-reduced-motion: reduce) { html { scroll-behavior: auto; } }
+
+/* Architecture diagram: inline SVG themed by the variables above (no inline styles, CSP-safe). */
+.diagram { margin: 0 0 1.4rem; padding: 1.2rem 1.2rem 0.9rem; background: var(--surface); border: 1px solid var(--line); border-radius: var(--radius); overflow-x: auto; }
+.diagram svg { display: block; width: 100%; min-width: 720px; height: auto; color: var(--muted); font-family: var(--sans); }
+.diagram figcaption { margin-top: 0.7rem; font-size: 0.9rem; color: var(--muted); }
+.dg-box { fill: var(--surface-2); stroke: var(--line-bright); stroke-width: 1.2; }
+.dg-key { stroke: var(--accent); stroke-width: 1.8; }
+.dg-title { fill: var(--ink); font-size: 13px; font-weight: 600; }
+.dg-sub { fill: var(--ink-dim); font-size: 11.5px; }
+.dg-label { fill: var(--muted); font-size: 11px; font-family: var(--mono); }
+.dg-line { stroke: currentColor; stroke-width: 1.4; fill: none; }
+.dg-dash { stroke-dasharray: 5 4; }
+.dg-head { fill: currentColor; }
