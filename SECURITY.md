@@ -19,7 +19,7 @@ Release tags (`v0.2.0` onwards) are signed with an SSH key held by the maintaine
 
 ```
 git clone https://github.com/commandctrl/adf.git && cd adf
-git -c gpg.ssh.allowedSignersFile=.github/allowed_signers tag -v v0.2.0
+git -c gpg.ssh.allowedSignersFile=.github/allowed_signers tag -v v0.2.1
 ```
 
 A valid tag prints `Good "git" signature for commandctrl@users.noreply.github.com with ED25519 key SHA256:B43Alvc52ygOH8mc6Iqy62tAjTYprPZ06j6KXiIxK1I`.
