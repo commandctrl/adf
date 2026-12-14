@@ -249,7 +249,8 @@ class Engine:
                 "kill_switch": self.policy.killed(), "channels": report or [ch.name for ch in self.channels],
                 "llm": getattr(self.advisor, "model", None), "llm_queue": self.llm_q.qsize(),
                 "sensor_silent": self.sensor_silent, "honeypot_events_rejected": self.detector.hp_rejected,
-                "inputs": {n: {"bad_lines": getattr(f, "bad_lines", 0)} for n, f in self.followers.items()}}
+                "inputs": {n: {"bad_lines": getattr(f, "bad_lines", 0), **dict(getattr(f, "stats", {}))}
+                           for n, f in self.followers.items()}}
 
     def _housekeeping(self, report):
         now = self.clock()

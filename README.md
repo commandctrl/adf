@@ -11,13 +11,14 @@ notifies, and a human decides.
 Its sibling project, [adf-honeypot](https://github.com/commandctrl/adf-honeypot), is a decoy built for the same
 attackers; ADF turns its events into alerts too.
 
-Python 3.11+ standard library only. Inputs: Suricata 8 (`eve.json`), reverse-proxy / gateway access logs (nginx,
-Envoy, AWS ALB; decrypted traffic Suricata cannot see behind TLS) and adf-honeypot events.
+Python 3.11+ standard library only. Inputs: Suricata 8 (`eve.json`), proxy, load balancer and WAF logs (nginx,
+Envoy, AWS ALB, AWS WAF, Cloudflare firewall events or any JSON log; decrypted traffic Suricata cannot see behind
+TLS, also from Kubernetes or Docker container logs and `*.gz` files) and adf-honeypot events.
 
 ```mermaid
 flowchart LR
     S["Suricata 8 sensor<br/>passive, in front of assets"] -- eve.json --> D
-    A["Proxy / gateway logs<br/>nginx, Envoy, ALB"] -- access logs --> D
+    A["Proxy / LB / WAF logs<br/>nginx, Envoy, ALB<br/>AWS WAF, Cloudflare"] -- access logs --> D
     H["adf-honeypot<br/>decoy + canaries"] -- events --> D
     D["Detectors<br/>success vs attempt rules<br/>auth abuse, fingerprints, recon<br/>AOF campaign tempo<br/>deception, canaries"] -- findings --> P
     P["Policy engine<br/>notify only (phase 1)<br/>dedupe, rate caps<br/>kill switch<br/>audit log"] -- alerts --> C
@@ -42,7 +43,7 @@ severity, add actions or send anything itself.
 | `aof-campaign` | Episodes of activity separated by pauses ("think time"), several tools (user agents or TLS fingerprints), repeated attack signals; a single-tool variant catches one tool driven in many episodes. High or critical adf-honeypot events by the same source count as attack episodes, so an agent that attacks the decoy and only probes your applications is still caught. Every campaign carries a 0-1 `confidence` and its parts | **inferred** |
 | `auth-abuse` | Login and token endpoints: credential guessing, password spraying (usernames read from request bodies), one account failing from many sources, a success after failures | measured |
 | `sensor-health` | No sensor records (Suricata's periodic stats count) for `heartbeat_s`: a dead or blind sensor otherwise looks like a quiet network | measured |
-| `attack-attempt` | Request-side rules: SQLi, XSS, traversal, null byte, command injection, JNDI, template injection | measured |
+| `attack-attempt` | Request-side rules: SQLi, XSS, traversal, null byte, command injection, JNDI, template injection. WAF verdicts from logs: a request a WAF blocked, challenged or counted (AWS WAF, Cloudflare, an ALB's WAF rejection, or any JSON log with a mapped rule field) | measured |
 | `recon` | Many requests to many distinct paths in a short window | measured counts |
 | `tool-fingerprint` | Offensive or scripted-client user agents (sqlmap, nikto, nuclei, gobuster, ffuf, nmap NSE, ...), and a browser user agent sent without any browser headers (spoofed UA) | measured |
 
@@ -50,6 +51,30 @@ Beyond the user agent, which any tool can fake: TLS fingerprints (JA4/JA3 from S
 request header-name order is fingerprinted (values are never kept), and recon findings carry path entropy and request
 tempo. Sources are the real client: behind a load balancer or reverse proxy listed in `trusted_proxies`, the
 rightmost untrusted `X-Forwarded-For` hop (anything further left was written by the client and can be forged).
+
+## Proxy, load balancer and WAF logs
+
+Each `[[access_log]]` turns one log into HTTP records (fingerprints, recon, campaigns and auth abuse apply; Suricata's
+signature rules do not). Formats were written against each vendor's documented fields.
+
+| Format | Reads | WAF verdict becomes an `attack-attempt` |
+|---|---|---|
+| `nginx-json`, `envoy-json` | JSON access logs | - |
+| `alb` | AWS Application Load Balancer access log; host from the request line | `waf` as the final action (AWS WAF rejected it; the ALB log does not name the rule) |
+| `aws-waf` | AWS WAF log | BLOCK, CAPTCHA or CHALLENGE by a rule (the rule inside a rule group), and COUNT matches |
+| `cloudflare-firewall` | Cloudflare Logpush `firewall_events` | every action except those that let the visitor through (`allow`, `bypass`, `...solved`, `...bypassed`) |
+| `json` | any JSON log via `fields`, including header lists (`httpRequest.headers.User-Agent`) | a record with `waf_rule` set |
+
+- **Many files:** `path` may be a glob (`**` recurses). Every matching file is followed, a rotated file is continued
+  by inode rather than read twice, and `*.gz` files (ALB logs synced from S3, say) are read once, capped at
+  `max_gz_mb` decompressed.
+- **Containers:** `wrap = "cri"` (Kubernetes / containerd) or `"docker"` (json-file driver) removes the runtime's
+  framing and joins split lines; `streams = ["stdout"]` drops stderr.
+- **Several apps behind one ingress:** `hosts` maps request hosts to assets (`"*.example.org"` means subdomains);
+  other hosts go to `asset`.
+- **WAF next to a load balancer:** `alerts_only = true` keeps only the WAF's verdicts, so a request in both logs is not
+  counted twice.
+- ADF reads local files only. Sync cloud logs first (for example `aws s3 sync`) and point a glob at the copy.
 
 ## Operations
 
@@ -146,7 +171,7 @@ python3 tools/rule_tests.py --image adf-sensor:local            # rule regressio
 ## Testing
 
 - **Unit and offline integration tests** (`tests/`), including prompt-injection containment, redaction, auth abuse,
-  checkpoint/restore and every access-log format.
+  checkpoint/restore, every access-log and WAF format, glob/gz following, file rotation and container log framing.
 - **Rule regression** (`tools/rule_tests.py`): one synthetic pcap per case, replayed through the shipped Suricata 8
   image. Every success rule has a positive case, and the false-positive patterns found against real AOFs have
   negative cases. 14 of 14 pass.
@@ -222,6 +247,11 @@ and new code: identical except those two new incidents.
 ## Known limits (phase 1)
 
 - Only HTTP is analysed (from Suricata or access logs); port scans and non-HTTP protocols are not covered yet.
+- Cloud control-plane logs are not read: CloudTrail, Azure Activity, GCP Cloud Audit and Kubernetes audit logs. An
+  agent that steals cloud credentials and works the cloud API is outside what ADF sees, and ADF pulls nothing from
+  cloud APIs (S3, CloudWatch, Logpush): it reads local files.
+- The load balancer, WAF, glob/gz and container-log inputs are unit-tested on synthetic records in the vendors'
+  documented formats; they have not been measured in the test range yet.
 - Auth-abuse outcomes come from status codes and redirects. A form that answers a failed login with `200` and an
   HTML error page is counted as neither success nor failure.
 - Header-order and spoofed-UA checks need Suricata's `dump-all-headers: request`, which also puts cookie and

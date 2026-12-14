@@ -1,13 +1,33 @@
-"""Reverse-proxy / gateway access logs as a second input.
+"""Reverse-proxy, load balancer and WAF logs as a second input.
 
-Suricata cannot read TLS traffic; the proxy or load balancer that terminates TLS can. Each [[access_log]] entry
-follows one log file and normalises every line into the record shape the detectors already read from Suricata's
-eve.json (event_type "http"), attributed to one configured asset. Tool fingerprints, recon, campaigns and auth abuse
-then work on decrypted traffic. Signature rules (attempt/success) still need Suricata.
+Suricata cannot read TLS traffic; the proxy, load balancer or WAF that terminates TLS can. Each [[access_log]] entry
+follows one log file, or every file matching a glob (adf.sources.GlobFollower), and normalises every line into the
+record shape the detectors already read from Suricata's eve.json (event_type "http"), so tool fingerprints, recon,
+campaigns and auth abuse work on decrypted traffic. Suricata's signature rules do not run on these records. Instead,
+a WAF verdict that blocked, challenged or counted a request becomes an eve-like "alert" record (category
+attack-attempt, severity `waf_severity`), so WAF hits count as attack signals in campaigns the way rule hits do.
 
-Formats: nginx-json, envoy-json, json (custom field map only), alb (AWS ALB text log). `fields` in the config maps
-our names (ts, src, method, uri, status, ua, xff, host, bytes, user, ctype, redirect) to the log's keys;
-dotted keys reach into nested JSON.
+Formats (field names checked against each vendor's documentation on 2026-12-14):
+  nginx-json, envoy-json  JSON access logs; the presets below map their usual field names.
+  alb                     AWS Application Load Balancer access log: space-separated, quoted fields in a documented
+                          order. The host is the one in the request line (field 13), else the TLS SNI (field 19).
+                          A final "waf" in actions_executed (field 23) means AWS WAF rejected the request: an alert
+                          (the ALB log does not name the rule).
+  aws-waf                 AWS WAF log (JSON). A BLOCK, CAPTCHA or CHALLENGE by a rule (the rule inside a rule group
+                          when one matched) is an alert; so is a COUNT match. ALLOW without a match is a request only;
+                          Default_Action is not a rule match.
+  cloudflare-firewall     Cloudflare Logpush firewall_events dataset (JSON), one line per security rule that acted.
+                          Actions that let the visitor through (allow, bypass, ...solved, ...bypassed) are requests
+                          only; every other action is an alert.
+  json                    any JSON log, mapped with `fields`.
+
+`fields` maps our names (see NAMES) to the log's keys. Dotted keys reach into nested JSON; a number indexes a list;
+any other name looks up a list of {"name": .., "value": ..} pairs, e.g. "httpRequest.headers.User-Agent". A record
+with `waf_rule` set is a WAF alert unless `waf_action` is one that lets the request through.
+
+`hosts` sends requests to assets by host ("api.example.org" = "api", "*.shop.example.org" = "shop"); any other host
+goes to `asset`. `alerts_only = true` keeps only the WAF alerts: use it for a WAF log next to the access log of the
+same front door, or every request is counted twice.
 """
 from __future__ import annotations
 
@@ -31,8 +51,28 @@ PRESETS = {
                    "bytes": ["bytes_sent"], "ctype": ["response_content_type"], "redirect": ["location"]},
     "json": {},
     "alb": {},
+    "aws-waf": {},
+    "cloudflare-firewall": {},
 }
 FORMATS = tuple(PRESETS)
+NAMES = ("ts", "src", "method", "uri", "query", "status", "ua", "xff", "host", "bytes", "user", "ctype", "redirect",
+         "waf_action", "waf_rule", "waf_msg")
+PASS_ACTIONS = frozenset({"allow", "bypass", "skip", "unknown", "none"})
+
+
+def passes(action) -> bool:
+    """True if a WAF action let the request through untouched (no alert)."""
+    a = str(action or "").strip().lower()
+    return a in PASS_ACTIONS or a.endswith(("solved", "bypassed", "withheld"))
+
+
+def _header(items: list, name: str):
+    """[{"name": "User-Agent", "value": ".."}, ...] -> the first value for `name` (case-insensitive)."""
+    n = name.lower()
+    for it in items[:200]:
+        if isinstance(it, dict) and str(it.get("name", "")).lower() == n:
+            return it.get("value")
+    return None
 
 
 def _get(rec: dict, key: str):
@@ -40,9 +80,17 @@ def _get(rec: dict, key: str):
         return rec[key]
     cur = rec
     for part in key.split("."):
-        if not isinstance(cur, dict) or part not in cur:
+        if isinstance(cur, dict):
+            cur = cur.get(part)
+        elif isinstance(cur, list):
+            if part.isdigit():
+                cur = cur[int(part)] if int(part) < len(cur) else None
+            else:
+                cur = _header(cur, part)
+        else:
             return None
-        cur = cur[part]
+        if cur is None:
+            return None
     return cur
 
 
@@ -55,8 +103,15 @@ def _pick(rec: dict, names) -> object:
 
 
 def _ts(v) -> datetime | None:
-    if isinstance(v, (int, float)):
-        return datetime.fromtimestamp(v / 1000 if v > 1e12 else v, timezone.utc)
+    if isinstance(v, str) and v.strip().isdigit():
+        v = int(v.strip())
+    if isinstance(v, (int, float)) and not isinstance(v, bool):
+        x = float(v)                                 # epoch in ns, us, ms or s
+        x = x / 1e9 if x > 1e17 else x / 1e6 if x > 1e14 else x / 1e3 if x > 1e11 else x
+        try:
+            return datetime.fromtimestamp(x, timezone.utc)
+        except (OverflowError, OSError, ValueError):
+            return None
     if not isinstance(v, str):
         return None
     s = v.strip()
@@ -87,8 +142,22 @@ def _addr(v) -> str | None:
         return None
 
 
+def norm_host(v) -> str:
+    """'App.Example.org:443' -> 'app.example.org' (no port, no trailing dot, lower case)."""
+    if not isinstance(v, str):
+        return ""
+    s = v.strip().lower()
+    if s.startswith("["):
+        s = s[1:].split("]", 1)[0]
+    elif s.count(":") == 1:
+        s = s.split(":", 1)[0]
+    return s.rstrip(".")[:255]
+
+
 def _alb(line: str) -> dict | None:
-    """AWS ALB access log line -> field dict (documented space-separated format, quoted fields)."""
+    """AWS ALB access log line -> our field names. AWS numbers the fields from 1; f[] counts from 0. The client writes
+    the request line and user agent (fields 13-14), so the later fields are used only for the host and the WAF flag,
+    which concern that client's own requests."""
     try:
         f = shlex.split(line, posix=True)
     except ValueError:
@@ -96,63 +165,168 @@ def _alb(line: str) -> dict | None:
     if len(f) < 14:
         return None
     req = f[12].split(" ")
-    url = req[1] if len(req) >= 2 else ""
-    if "://" in url:                                  # "GET https://host:443/path?q HTTP/1.1"
-        url = "/" + url.split("://", 1)[1].split("/", 1)[1] if "/" in url.split("://", 1)[1] else "/"
-    return {"ts": f[1], "src": f[3], "status": f[8], "method": req[0] if req else "", "uri": url, "ua": f[13],
-            "bytes": f[11]}
+    target, host = (req[1] if len(req) >= 2 else ""), ""
+    if "://" in target:                              # "GET https://host:443/path?q HTTP/1.1"
+        authority, _, path = target.split("://", 1)[1].partition("/")
+        host, target = norm_host(authority), "/" + path
+    if not host and len(f) > 18 and f[18] != "-":
+        host = norm_host(f[18])                      # TLS SNI
+    out = {"ts": f[1], "src": f[3], "status": f[8], "method": req[0] if req else "", "uri": target, "ua": f[13],
+           "bytes": f[11], "host": host}
+    actions = f[22].split(",") if len(f) > 22 and f[22] != "-" else []
+    if actions and actions[-1] == "waf":             # waf as the final action: AWS WAF rejected the request
+        out["waf"] = {"action": "BLOCK", "rule": "waf-reject",
+                      "msg": "AWS WAF rejected the request (the ALB log does not name the rule)"}
+    return out
+
+
+def _aws_waf(rec: dict) -> dict:
+    h = rec.get("httpRequest") if isinstance(rec.get("httpRequest"), dict) else {}
+    hdrs = h.get("headers") if isinstance(h.get("headers"), list) else []
+    out = {"ts": rec.get("timestamp"), "src": h.get("clientIp"), "method": h.get("httpMethod"), "uri": h.get("uri"),
+           "query": h.get("args"), "ua": _header(hdrs, "user-agent"), "host": _header(hdrs, "host"),
+           "xff": _header(hdrs, "x-forwarded-for"), "status": rec.get("responseCodeSent")}
+    action, rule, group = str(rec.get("action") or ""), str(rec.get("terminatingRuleId") or ""), ""
+    groups = [g for g in (rec.get("ruleGroupList") or [])[:50] if isinstance(g, dict)]
+    for g in groups:
+        t = g.get("terminatingRule")
+        if isinstance(t, dict) and t.get("ruleId"):
+            group, rule = rule, str(t["ruleId"])     # the rule group's reference -> the rule inside it
+            break
+    counted = []
+    for lst in [rec.get("nonTerminatingMatchingRules")] + [g.get("nonTerminatingMatchingRules") for g in groups]:
+        for m in (lst if isinstance(lst, list) else [])[:50]:
+            if isinstance(m, dict) and m.get("ruleId") and str(m.get("action") or "COUNT").upper() == "COUNT":
+                counted.append(str(m["ruleId"]))   # CAPTCHA / CHALLENGE are non-terminating only with a valid token
+    hit = rule if rule and rule != "Default_Action" else ""
+    matched = ([hit] if hit else []) + counted
+    if hit and not passes(action):
+        out["waf"] = {"action": action.upper(), "rule": hit, "group": group, "matched": matched}
+    elif counted:
+        out["waf"] = {"action": "COUNT", "rule": counted[0], "matched": matched}
+    return out
+
+
+def _cloudflare(rec: dict) -> dict:
+    out = {"ts": rec.get("Datetime"), "src": rec.get("ClientIP"), "method": rec.get("ClientRequestMethod"),
+           "uri": rec.get("ClientRequestPath"), "query": rec.get("ClientRequestQuery"),
+           "ua": rec.get("ClientRequestUserAgent"), "host": rec.get("ClientRequestHost"),
+           "status": rec.get("EdgeResponseStatus")}
+    action = str(rec.get("Action") or "unknown")
+    if not passes(action):
+        out["waf"] = {"action": action, "rule": str(rec.get("RuleID") or rec.get("Source") or "rule"),
+                      "group": str(rec.get("Source") or ""), "msg": rec.get("Description")}
+    return out
 
 
 class Normalizer:
-    """One [[access_log]] entry -> callable(raw line or dict) -> eve-like http record (or None if unusable)."""
+    """One [[access_log]] entry -> callable(raw line or dict) -> an eve-like http record; a list (the request and its
+    WAF alert); [] (nothing to report, alerts_only); or None (unusable line)."""
 
-    def __init__(self, spec: dict, asset: dict):
+    def __init__(self, spec: dict, asset: dict, assets: dict | None = None):
         self.name = str(spec["name"])
         self.format = spec.get("format", "nginx-json")
         fmap = {k: [v] if isinstance(v, str) else list(v) for k, v in (spec.get("fields") or {}).items()}
         self.fields = {**PRESETS.get(self.format, {}), **fmap}
-        ports = asset.get("ports") or [443]
-        self.asset_ip, self.asset_port = asset["ip"], int(ports[0])
+        self.default = asset
+        assets = assets or {}
+        self.exact, self.wild = {}, []
+        for pattern, name in (spec.get("hosts") or {}).items():
+            a = assets.get(name)
+            if a is None:
+                continue                             # adf.config rejects this
+            p = str(pattern).strip().lower().rstrip(".")
+            if p.startswith("*."):
+                self.wild.append((p[1:], a))         # "*.example.org" -> ".example.org": subdomains only
+            else:
+                self.exact[norm_host(p)] = a
+        self.wild.sort(key=lambda x: -len(x[0]))     # most specific suffix first
+        self.alerts_only = bool(spec.get("alerts_only", False))
+        self.waf_severity = str(spec.get("waf_severity", "medium"))
         self.bad = 0
 
-    def __call__(self, raw):
+    def asset_for(self, host) -> dict:
+        h = norm_host(host)
+        if h:
+            if h in self.exact:
+                return self.exact[h]
+            for suffix, a in self.wild:
+                if h.endswith(suffix):
+                    return a
+        return self.default
+
+    def _parse(self, raw) -> dict | None:
         if self.format == "alb":
-            rec = _alb(raw) if isinstance(raw, str) else None
-            get = (lambda k: rec.get(k)) if rec else None
-        else:
-            if isinstance(raw, str):
-                try:
-                    raw = json.loads(raw)
-                except ValueError:
-                    raw = None
-            rec = raw if isinstance(raw, dict) else None
-            get = (lambda k: _pick(rec, self.fields.get(k, []))) if rec else None
-        if not get:
+            return _alb(raw) if isinstance(raw, str) else None
+        if isinstance(raw, str):
+            try:
+                raw = json.loads(raw)
+            except ValueError:
+                return None
+        if not isinstance(raw, dict):
+            return None
+        if self.format == "aws-waf":
+            return _aws_waf(raw)
+        if self.format == "cloudflare-firewall":
+            return _cloudflare(raw)
+        out = {k: _pick(raw, self.fields.get(k, [])) for k in NAMES}
+        if out.get("waf_rule") not in (None, ""):
+            action = str(out.get("waf_action") or "match")
+            if not passes(action):
+                out["waf"] = {"action": action, "rule": str(out["waf_rule"]), "msg": out.get("waf_msg")}
+        return out
+
+    def __call__(self, raw):
+        rec = self._parse(raw)
+        if not rec:
             self.bad += 1
             return None
-        dt, src = _ts(get("ts")), _addr(get("src"))
-        uri, method = get("uri"), get("method")
+        dt, src = _ts(rec.get("ts")), _addr(rec.get("src"))
+        uri, method = rec.get("uri"), rec.get("method")
         if isinstance(uri, str) and " " in uri and not method:        # nginx $request = "GET /x HTTP/1.1"
             parts = uri.split(" ")
             method, uri = parts[0], parts[1] if len(parts) > 1 else "/"
-        try:
-            status = int(get("status"))
-        except (TypeError, ValueError):
-            status = None
         if not dt or not src or not isinstance(uri, str):
             self.bad += 1
             return None
+        q = rec.get("query")
+        if isinstance(q, str) and q.lstrip("?") and "?" not in uri:     # WAF logs keep the query string apart
+            uri = f"{uri}?{q.lstrip('?')}"
+        try:
+            status = int(rec.get("status"))
+        except (TypeError, ValueError):
+            status = None
         http = {"http_method": str(method or "")[:10], "url": uri[:4000], "status": status,
-                "http_user_agent": str(get("ua") or "")[:1000], "hostname": str(get("host") or "")[:255],
-                "length": get("bytes"), "http_content_type": str(get("ctype") or "")[:100],
-                "redirect": str(get("redirect") or "")[:1000]}
-        user = get("user")
+                "http_user_agent": str(rec.get("ua") or "")[:1000], "hostname": str(rec.get("host") or "")[:255],
+                "length": rec.get("bytes"), "http_content_type": str(rec.get("ctype") or "")[:100],
+                "redirect": str(rec.get("redirect") or "")[:1000]}
+        user = rec.get("user")
         if isinstance(user, str) and user:
             http["username"] = user[:64]
-        xff = get("xff")
-        out = {"timestamp": dt.astimezone(timezone.utc).strftime("%Y-%m-%dT%H:%M:%S.%f+0000"), "event_type": "http",
-               "in_iface": f"accesslog:{self.name}", "src_ip": src, "src_port": 0, "dest_ip": self.asset_ip,
-               "dest_port": self.asset_port, "proto": "TCP", "http": {k: v for k, v in http.items() if v not in (None, "")}}
+        http = {k: v for k, v in http.items() if v not in (None, "")}
+        a = self.asset_for(rec.get("host"))
+        ports = a.get("ports") or [443]
+        base = {"timestamp": dt.astimezone(timezone.utc).strftime("%Y-%m-%dT%H:%M:%S.%f+0000"),
+                "in_iface": f"accesslog:{self.name}", "adf_asset": str(a.get("name") or ""), "src_ip": src,
+                "src_port": 0, "dest_ip": a["ip"], "dest_port": int(ports[0]), "proto": "TCP"}
+        xff = rec.get("xff")
         if isinstance(xff, str) and xff:
-            out["xff"] = xff[:500]
-        return out
+            base["xff"] = xff[:500]
+        out = [] if self.alerts_only else [{**base, "event_type": "http", "http": http}]
+        if isinstance(rec.get("waf"), dict):
+            out.append(self._alert(base, http, rec["waf"]))
+        return out[0] if len(out) == 1 else out
+
+    def _alert(self, base: dict, http: dict, waf: dict) -> dict:
+        action, rule = str(waf.get("action") or "match")[:24], str(waf.get("rule") or "rule")[:120]
+        msg = str(waf.get("msg") or "")[:160]
+        sid = f"waf:{self.name}:{rule}"
+        w = {"action": action, "rule": rule, "log": self.name, "format": self.format}
+        if waf.get("group"):
+            w["group"] = str(waf["group"])[:200]
+        if waf.get("matched"):
+            w["matched"] = [str(m)[:120] for m in waf["matched"][:10]]
+        return {**base, "event_type": "alert", "http": http,
+                "alert": {"signature_id": sid, "signature": f"WAF {action}: {rule}" + (f" - {msg}" if msg else ""),
+                          "adf_rule": sid, "waf": w,
+                          "metadata": {"adf_category": ["attack-attempt"], "adf_severity": [self.waf_severity]}}}

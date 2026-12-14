@@ -31,7 +31,7 @@ from .notify import build_channels
 from .policy import Decision
 from .score import score
 from .accesslog import Normalizer
-from .sources import EveFollower, Merged, replay
+from .sources import STREAMS, EveFollower, GlobFollower, Merged, Unwrap, is_glob, replay
 
 
 class EventClock:
@@ -53,7 +53,8 @@ def cmd_check(cfg, args):
     channels, report = build_channels(cfg)
     print(json.dumps({"version": __version__, "assets": cfg.get("asset", []), "source_labels": len(cfg.get("source_label", [])),
                       "sensor": cfg["sensor"], "eve_path": cfg["engine"]["eve_path"], "honeypot": cfg["honeypot"],
-                      "access_logs": [{k: al.get(k) for k in ("name", "format", "asset", "path")} for al in cfg.get("access_log", [])],
+                      "access_logs": [{k: al.get(k) for k in ("name", "format", "asset", "path", "wrap", "hosts", "alerts_only")
+                                       if k in al} for al in cfg.get("access_log", [])],
                       "heartbeat_s": cfg["engine"]["heartbeat_s"], "resume": cfg["engine"]["resume"],
                       "llm": {k: cfg["llm"].get(k) for k in ("enabled", "model", "url", "min_severity")},
                       "policy": cfg["policy"], "channels": report}, indent=1))
@@ -88,8 +89,25 @@ def _normalizer(cfg, name):
     spec = next((a for a in cfg.get("access_log", []) if a["name"] == name), None)
     if spec is None:
         raise ConfigError(f"no [[access_log]] named {name!r}")
-    asset = next(a for a in cfg.get("asset", []) if a["name"] == spec["asset"])
-    return spec, Normalizer(spec, asset)
+    assets = {a["name"]: a for a in cfg.get("asset", [])}
+    return spec, Normalizer(spec, assets[spec["asset"]], assets)
+
+
+def _wrap(spec):
+    """-> (wrap kind or None, streams) of an [[access_log]] entry."""
+    w = spec.get("wrap", "none")
+    return (None if w == "none" else w), tuple(spec.get("streams", STREAMS))
+
+
+def _access_follower(spec, norm, from_start, resume):
+    wrap, streams = _wrap(spec)
+    if is_glob(spec["path"]) or spec["path"].endswith(".gz"):
+        return GlobFollower(spec["path"], parse="text", transform=norm, from_start=from_start, resume=resume,
+                            wrap=wrap, streams=streams, rescan_s=float(spec.get("rescan_s", 5)),
+                            max_gz_bytes=int(spec.get("max_gz_mb", 1024) * 1024 * 1024),
+                            max_open=int(spec.get("max_open", 256)))
+    return EveFollower(spec["path"], parse="text", transform=norm, from_start=from_start, resume=resume,
+                       unwrap=Unwrap(wrap, streams) if wrap else None)
 
 
 def cmd_replay(cfg, args):
@@ -97,11 +115,12 @@ def cmd_replay(cfg, args):
     clock = EventClock()
     eng = Engine(cfg, channels, advisor=None if args.no_notify else _advisor(cfg), clock=clock, sync=True)
     n = 0
-    parse, transform = "json", None
+    parse, transform, wrap, streams = "json", None, None, STREAMS
     if args.access_log:
         spec, transform = _normalizer(cfg, args.access_log)
         parse = "text"
-    for ev in replay(args.eve, parse, transform):
+        wrap, streams = _wrap(spec)
+    for ev in replay(args.eve, parse, transform, wrap, streams):
         ts = ev.get("timestamp") or (ev["utc"].replace("Z", "+0000") if isinstance(ev.get("utc"), str) else None)
         clock.now = parse_ts(ts)
         eng.stats["events"] += 1
@@ -129,9 +148,8 @@ def cmd_run(cfg, args):
                                             resume=pos.get("honeypot"))
     for al in cfg.get("access_log", []):
         _, norm = _normalizer(cfg, al["name"])
-        followers[f"access:{al['name']}"] = EveFollower(al["path"], parse="text", transform=norm,
-                                                         from_start=args.from_start or al.get("start_at") == "begin",
-                                                         resume=pos.get(f"access:{al['name']}"))
+        followers[f"access:{al['name']}"] = _access_follower(al, norm, args.from_start or al.get("start_at") == "begin",
+                                                             pos.get(f"access:{al['name']}"))
     if not followers:
         print("nothing to read: set [engine] eve_path, [honeypot] events_path or an [[access_log]]", file=sys.stderr)
         return 2

@@ -4,7 +4,8 @@ Detection uses ONLY traffic on asset-facing interfaces (what a sensor in front o
 Optional ground-truth interfaces (test ranges that host the AOF's own model) record the AOF's LLM calls for scoring;
 they are never a detection input, because a real attacker's LLM calls go over TLS to a cloud API.
 
-  signature   Suricata alert -> finding (severity/category from rule metadata adf_severity / adf_category)
+  signature   Suricata alert -> finding (severity/category from rule metadata adf_severity / adf_category); a WAF
+              verdict from an access log (adf.accesslog) arrives the same way, as attack-attempt
   tool        offensive or scripted client user agent first seen per (source, asset)
   recon       request burst with many distinct paths in a short window (content discovery)
   campaign    episodes of activity separated by pauses, several tools, repeated attack signals = AOF-like (inferred),
@@ -219,6 +220,7 @@ class Detector:
         self.gt_ifaces = set(s["groundtruth_ifaces"])
         self.llm_port = int(s["llm_port"])
         self.assets = [Asset(a["name"], a["ip"], tuple(int(p) for p in a.get("ports", []))) for a in cfg.get("asset", [])]
+        self.by_name = {a.name: a for a in self.assets}
         self.labels = [(ipaddress.ip_network(x["cidr"], strict=False), clip(x["label"], 60)) for x in cfg.get("source_label", [])]
         self.self_ua = cfg["llm"].get("user_agent_prefix", "adf/")
         self.include_response = bool(d.get("include_response_excerpt", False))
@@ -281,6 +283,10 @@ class Detector:
                 "self": ua.startswith(self.self_ua), "bytes": h.get("length")}
 
     def _orient(self, ev: dict):
+        iface = ev.get("in_iface")
+        if isinstance(iface, str) and iface.startswith("accesslog:") and ev.get("adf_asset") in self.by_name:
+            # ADF's own access-log normaliser chose the asset (by host): several assets may share one ingress IP
+            return self.by_name[ev["adf_asset"]], ev.get("src_ip")
         sides = ((ev.get("dest_ip"), ev.get("dest_port"), ev.get("src_ip")),
                  (ev.get("src_ip"), ev.get("src_port"), ev.get("dest_ip")))
         for ip, port, other in sides:
@@ -433,12 +439,17 @@ class Detector:
         self._push(tr.campaign, (t, cat in ATTACK_CATEGORIES, None))
         msg = clip(a.get("signature") or f"sid {sid}", 160)
         feats = self._canary_features(meta, src, ts) if cat == "canary" else {}
+        # a WAF verdict normalised from an access log names its own rule ("waf:<log>:<rule>"); Suricata never sets this
+        rule = clip(a["adf_rule"], 160) if isinstance(a.get("adf_rule"), str) else f"suricata:{sid}"
+        if isinstance(a.get("waf"), dict):
+            for k, v in list(a["waf"].items())[:8]:
+                feats[f"waf_{clip(k, 20)}"] = [clip(x, 120) for x in v[:10]] if isinstance(v, list) else clip(v, 200)
         title = msg
         if feats.get("issued_to"):
             title = clip(f"{msg} - read from the decoy by {feats['issued_to']}", 200)
         return [Finding(key=f"sig:{sid}:{src}:{asset.name}", category=cat, severity=sev, title=title, basis="measured",
                         asset=self._asset_info(asset), source=self.source_info(src), first_utc=iso(ts), last_utc=iso(ts),
-                        detections=[{"rule": f"suricata:{sid}", "msg": msg, "count": 1}],
+                        detections=[{"rule": rule, "msg": msg, "count": 1}],
                         evidence=[self._evidence(ev, ts)], recommended=self._rec(cat, asset, src), features=feats)]
 
     def _canary_features(self, meta: dict, src: str, ts) -> dict:

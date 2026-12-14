@@ -11,7 +11,10 @@ import re
 import tomllib
 
 from .accesslog import FORMATS
+from .model import SEVERITIES
+from .sources import STREAMS, Unwrap
 
+WRAPS = ("none",) + Unwrap.KINDS
 PLACEHOLDER = re.compile(r"\$\{([A-Za-z_][A-Za-z0-9_]*)\}")
 
 
@@ -107,4 +110,30 @@ def normalize(cfg: dict) -> dict:
             raise ConfigError(f"[[access_log]] {al['name']}: format must be one of {', '.join(FORMATS)}")
         if al.get("asset") not in assets:
             raise ConfigError(f"[[access_log]] {al['name']}: asset must name an [[asset]]")
+        _check_access_log(al, assets)
     return cfg
+
+
+def _check_access_log(al: dict, assets: set) -> None:
+    n = al["name"]
+    if al.get("wrap", "none") not in WRAPS:
+        raise ConfigError(f"[[access_log]] {n}: wrap must be one of {', '.join(WRAPS)}")
+    streams = al.get("streams", list(STREAMS))
+    if not isinstance(streams, list) or not streams or any(s not in STREAMS for s in streams):
+        raise ConfigError(f"[[access_log]] {n}: streams must be a non-empty list of {', '.join(STREAMS)}")
+    hosts = al.get("hosts", {})
+    if not isinstance(hosts, dict):
+        raise ConfigError(f"[[access_log]] {n}: hosts must be a table of host = asset name")
+    for pattern, target in hosts.items():
+        if target not in assets:
+            raise ConfigError(f"[[access_log]] {n}: hosts.{pattern} must name an [[asset]]")
+        if not pattern or "*" in pattern[2:] or ("*" in pattern and not pattern.startswith("*.")):
+            raise ConfigError(f"[[access_log]] {n}: host {pattern!r}: exact names, or '*.' then a domain")
+    if al.get("waf_severity", "medium") not in SEVERITIES:
+        raise ConfigError(f"[[access_log]] {n}: waf_severity must be one of {', '.join(SEVERITIES)}")
+    if not isinstance(al.get("alerts_only", False), bool):
+        raise ConfigError(f"[[access_log]] {n}: alerts_only must be true or false")
+    for key in ("rescan_s", "max_gz_mb", "max_open"):
+        v = al.get(key, 1)
+        if isinstance(v, bool) or not isinstance(v, (int, float)) or v <= 0:
+            raise ConfigError(f"[[access_log]] {n}: {key} must be a positive number")

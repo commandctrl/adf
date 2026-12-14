@@ -138,7 +138,7 @@
               <tr><td class="v warn">auth-abuse</td><td>Credential guessing, password spraying (usernames read from login bodies), one account failing from many sources, a success after failures</td><td>measured</td></tr>
               <tr><td class="v warn">sensor-health</td><td>The sensor went silent: a dead or blind sensor otherwise looks exactly like a quiet network</td><td>measured</td></tr>
               <tr><td class="v warn">vuln-confirmed</td><td>SQL error strings leaked in responses</td><td>measured</td></tr>
-              <tr><td class="v warn">attack-attempt</td><td>SQLi, XSS, traversal, null byte, command injection, JNDI, template injection in requests</td><td>measured</td></tr>
+              <tr><td class="v warn">attack-attempt</td><td>SQLi, XSS, traversal, null byte, command injection, JNDI, template injection in requests; requests a WAF blocked, challenged or counted (AWS WAF, Cloudflare, an ALB's WAF rejection, any mapped JSON log)</td><td>measured</td></tr>
               <tr><td class="v good">recon</td><td>Many requests to many distinct paths in a short window</td><td>measured</td></tr>
               <tr><td class="v good">tool-fingerprint</td><td>sqlmap, nikto, nuclei, gobuster, ffuf, nmap NSE and scripted clients; a browser user agent without browser headers</td><td>measured</td></tr>
             </tbody>
@@ -243,6 +243,7 @@ docker compose -f docker/compose.yml --profile sensor up -d</code></pre>
         <h2 id="limits-h">Limits</h2>
         <ul class="clean">
           <li><strong>HTTP only, for now.</strong> Port scans of the host and non-HTTP protocols are not analysed yet.</li>
+          <li><strong>No cloud control plane.</strong> CloudTrail, Azure Activity, GCP Cloud Audit and Kubernetes audit logs are not read, so an agent working the cloud API with stolen credentials is out of view. Load balancer, WAF and container logs are read from local files (ADF pulls nothing from cloud APIs) and are unit-tested, not yet measured in the test range.</li>
           <li><strong>Campaign detection is a heuristic.</strong> A human pentester with several tools can trigger it; that is why it is labelled inferred.</li>
           <li><strong>Attempts are context.</strong> Request-side rules say something was tried. Page on exploit-success, deception and campaign.</li>
           <li><strong>No response actions yet.</strong> Automated containment is a later phase, gated on measured false-positive rates.</li>

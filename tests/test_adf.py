@@ -1,5 +1,6 @@
 """ADF unit + offline integration tests (stdlib unittest). All traffic here is synthetic and built in this file;
 addresses are RFC 5737 documentation ranges (192.0.2.0/24, 198.51.100.0/24, 203.0.113.0/24)."""
+import gzip
 import hashlib
 import hmac
 import json
@@ -26,7 +27,7 @@ from adf.notify.builtin import Command, FileChannel, PagerDuty, Slack, Syslog, T
 from adf.policy import Decision, Policy  # noqa: E402
 from adf.score import score  # noqa: E402
 from adf.sink import make_server  # noqa: E402
-from adf.sources import EveFollower, Merged  # noqa: E402
+from adf.sources import SKIP, EveFollower, GlobFollower, Merged, Unwrap, replay  # noqa: E402
 
 T0 = datetime(2026, 12, 7, 7, 0, 0, tzinfo=timezone.utc)
 APP, APP_B = ("192.0.2.10", 3000), ("192.0.2.20", 80)
@@ -893,6 +894,261 @@ class ImprovementTests(unittest.TestCase):
         self.assertGreaterEqual(res["scenarios"], 14)
         self.assertEqual(res["benign_with_alerts"], 0)
         self.assertEqual([r["scenario"] for r in res["results"] if not r["ok"]], [])
+
+
+def drain(it, idle=3):
+    """Records from a follower's iterator until it has been idle `idle` times in a row (the iterator stays open)."""
+    out, n = [], 0
+    for rec in it:
+        if rec is None:
+            n += 1
+            if n >= idle:
+                break
+            continue
+        n = 0
+        out.append(rec)
+    return out
+
+
+def alb_line(host="app.example.org", actions="forward", ua="sqlmap/1.9", status=200, path="/cart?id=1"):
+    """AWS ALB access log line, fields in the documented order (1-based numbers in the comments of adf.accesslog)."""
+    return (f'https 2026-12-07T07:00:03.000000Z app/edge/abc 203.0.113.7:4711 192.0.2.10:3000 0.001 0.002 0.000 '
+            f'{status} {status} 120 300 "GET https://{host}:443{path} HTTP/1.1" "{ua}" ECDHE-RSA-AES128-GCM-SHA256 '
+            f'TLSv1.2 arn:aws:elasticloadbalancing:x "Root=1-x" "{host}" "-" 0 2026-12-07T07:00:03.000000Z '
+            f'"{actions}" "-" "-"')
+
+
+def aws_waf(action="ALLOW", term="Default_Action", groups=(), ntm=(), args="", ua="sqlmap/1.9", sec=0):
+    """AWS WAF log record in the shape of AWS's documented examples (values synthetic)."""
+    return json.dumps({"timestamp": int((T0 + timedelta(seconds=sec)).timestamp() * 1000), "formatVersion": 1,
+                       "terminatingRuleId": term, "terminatingRuleType": "REGULAR", "action": action,
+                       "httpSourceName": "ALB", "ruleGroupList": list(groups), "nonTerminatingMatchingRules": list(ntm),
+                       "httpRequest": {"clientIp": "203.0.113.9", "country": "-", "uri": "/search", "args": args,
+                                       "headers": [{"name": "Host", "value": "app.example.org"},
+                                                   {"name": "User-Agent", "value": ua}],
+                                       "httpVersion": "HTTP/1.1", "httpMethod": "GET", "requestId": "r-1"}})
+
+
+class CloudInputTests(unittest.TestCase):
+    """Glob + gz followers, container log framing, load balancer host mapping and WAF verdicts."""
+    SHARED = '[[asset]]\nname = "shop"\nip = "192.0.2.10"\nports = [3000]\n'   # same ingress IP and port as app-a
+
+    def assets(self):
+        return {"app-a": {"name": "app-a", "ip": APP[0], "ports": [APP[1]]},
+                "shop": {"name": "shop", "ip": APP[0], "ports": [APP[1]]}}
+
+    def tmp(self) -> Path:
+        return Path(self.enterContext(tempfile.TemporaryDirectory()))
+
+    def follow(self, f):
+        it = iter(f)
+        self.addCleanup(it.close)              # closed even when an assertion fails (Windows keeps open files)
+        return it
+
+    def follower(self, pattern, **kw):
+        kw.setdefault("parse", "json")
+        return GlobFollower(pattern, poll=0.01, rescan_s=0, settle_s=0, **kw)
+
+    # -- glob + gz follower ------------------------------------------------------------------------------------------
+    def test_glob_follower_skips_history_reads_new_files_and_gz_once(self):
+        d = str(self.tmp())
+        p = Path(d)
+        (p / "a.log").write_text('{"n": 0}\n')
+        with gzip.open(p / "old.log.gz", "wt") as g:
+            g.write('{"n": 99}\n')
+        f = self.follower(str(p / "*.log*"))
+        it = self.follow(f)
+        self.assertEqual(drain(it), [])                     # start at the end: history is skipped
+        with open(p / "a.log", "a") as h:
+            h.write('{"n": 1}\n')
+        (p / "b.log").write_text('{"n": 2}\n')              # a new file is read from its start
+        with gzip.open(p / "new.log.gz", "wt") as g:
+            g.write('{"n": 3}\n{"n": 4}\n')
+        self.assertEqual(sorted(r["n"] for r in drain(it)), [1, 2, 3, 4])
+        self.assertEqual(drain(it), [])                     # nothing is read twice
+        self.assertEqual((f.stats["gz_read"], f.stats["files_followed"]), (1, 2))
+
+    @unittest.skipIf(os.name == "nt", "Windows cannot rename a file that another handle holds open")
+    def test_glob_follower_continues_rotated_files_and_reads_moved_ones_to_the_end(self):
+        d = str(self.tmp())
+        p = Path(d)
+        (p / "archive").mkdir()
+        (p / "app.log").write_text('{"n": 0}\n{"n": 1}\n')
+        f = self.follower(str(p / "app.log*"), from_start=True)
+        it = self.follow(f)
+        self.assertEqual([r["n"] for r in drain(it)], [0, 1])
+        with open(p / "app.log", "a") as h:
+            h.write('{"n": 2}\n')
+        os.replace(p / "app.log", p / "app.log.1")          # rotated: same file, new matching name
+        (p / "app.log").write_text('{"n": 3}\n')
+        self.assertEqual(sorted(r["n"] for r in drain(it)), [2, 3])
+        with open(p / "app.log.1", "a") as h:
+            h.write('{"n": 4}\n')
+        os.replace(p / "app.log.1", p / "archive" / "old")  # no longer matches: read to its end, then closed
+        self.assertEqual([r["n"] for r in drain(it)], [4])
+        self.assertEqual(f.stats["files_followed"], 1)
+
+    def test_glob_follower_resumes_offsets_and_finished_gz(self):
+        d = str(self.tmp())
+        p = Path(d)
+        (p / "a.log").write_text('{"n": 0}\n{"n": 1}\n')
+        with gzip.open(p / "g1.log.gz", "wt") as g:
+            g.write('{"n": 10}\n')
+        f1 = self.follower(str(p / "*.log*"), from_start=True)
+        it = self.follow(f1)
+        self.assertEqual(sorted(r["n"] for r in drain(it)), [0, 1, 10])
+        pos = json.loads(json.dumps(f1.pos))                 # as written to checkpoint.json
+        it.close()                                           # ADF stops
+        with open(p / "a.log", "a") as h:                    # while ADF is down
+            h.write('{"n": 2}\n')
+        (p / "b.log").write_text('{"n": 3}\n')
+        with gzip.open(p / "g2.log.gz", "wt") as g:
+            g.write('{"n": 11}\n')
+        it2 = self.follow(self.follower(str(p / "*.log*"), resume=pos))
+        self.assertEqual(sorted(r["n"] for r in drain(it2)), [2, 3, 11])   # nothing skipped, nothing repeated
+
+    def test_gz_bomb_is_capped_and_bad_gz_is_counted(self):
+        d = str(self.tmp())
+        p = Path(d)
+        f = self.follower(str(p / "*.gz"), max_gz_bytes=500)
+        it = self.follow(f)
+        drain(it)
+        with gzip.open(p / "big.log.gz", "wt") as g:
+            g.write("".join(f'{{"n": {i}}}\n' for i in range(100000)))   # ~1.1 MB from a few KB
+        (p / "bad.log.gz").write_bytes(b"not gzip at all\n")
+        got = drain(it)
+        self.assertLess(len(got), 100)
+        self.assertEqual((f.stats["gz_truncated"], f.stats["gz_errors"], f.stats["gz_read"]), (1, 1, 2))
+
+    # -- container log framing -----------------------------------------------------------------------------------------
+    def test_cri_and_docker_framing_is_unwrapped(self):
+        u = Unwrap("cri", ("stdout",))
+        self.assertEqual(u('2026-12-07T07:00:01.000000001Z stdout F {"a": 1}'), '{"a": 1}')
+        self.assertIs(u('2026-12-07T07:00:01.000000002Z stdout P {"a": '), SKIP)
+        self.assertIs(u('2026-12-07T07:00:01.000000003Z stderr F upstream timed out'), SKIP)   # other stream
+        self.assertEqual(u('2026-12-07T07:00:01.000000004Z stdout F 2}'), '{"a": 2}')          # split entry joined
+        self.assertIsNone(u('{"not": "cri"}'))
+        dk = Unwrap("docker")
+        self.assertEqual(dk(json.dumps({"log": "x\n", "stream": "stdout", "time": "2026-12-07T07:00:01Z"})), "x")
+        self.assertIs(dk(json.dumps({"log": "par", "stream": "stdout"})), SKIP)
+        self.assertEqual(dk(json.dumps({"log": "t\n", "stream": "stdout"})), "part")
+        self.assertIsNone(dk("plain text"))
+
+    def test_kubernetes_ingress_log_through_cri_and_gz_replay(self):
+        from adf.accesslog import Normalizer
+        rec = {"time_iso8601": "2026-12-07T07:00:01+00:00", "remote_addr": "203.0.113.5", "request_method": "GET",
+               "request_uri": "/login", "status": "401", "http_user_agent": "sqlmap/1.9"}
+        norm = Normalizer({"name": "ingress", "format": "nginx-json"}, self.assets()["app-a"])
+        line = "2026-12-07T07:00:01.123456789Z stdout F " + json.dumps(rec)
+        self.assertIsNone(norm(line))                            # control: framed line without wrap is unusable
+        with tempfile.TemporaryDirectory() as d:
+            path = str(Path(d) / "0.log.gz")
+            with gzip.open(path, "wt") as g:
+                g.write(line + "\n2026-12-07T07:00:02Z stderr F [error] upstream timed out\n")
+            got = list(replay(path, "text", norm, wrap="cri", streams=("stdout",)))
+        self.assertEqual([(r["src_ip"], r["http"]["status"], r["adf_asset"]) for r in got], [("203.0.113.5", 401, "app-a")])
+
+    # -- load balancer host mapping -------------------------------------------------------------------------------------
+    def test_alb_host_maps_asset_and_waf_reject_becomes_alert(self):
+        from adf.accesslog import Normalizer
+        a = self.assets()
+        n = Normalizer({"name": "alb", "format": "alb", "hosts": {"shop.example.org": "shop", "*.shop.example.org": "shop"}},
+                       a["app-a"], a)
+        rej = n(alb_line(host="Shop.Example.org", actions="waf", status=403))
+        self.assertEqual([r["event_type"] for r in rej], ["http", "alert"])
+        self.assertEqual({r["adf_asset"] for r in rej}, {"shop"})
+        self.assertEqual((rej[0]["http"]["url"], rej[0]["http"]["hostname"]), ("/cart?id=1", "shop.example.org"))
+        self.assertEqual((rej[1]["alert"]["signature_id"], rej[1]["alert"]["metadata"]["adf_severity"]), ("waf:alb:waf-reject", ["medium"]))
+        self.assertIsInstance(n(alb_line(actions="waf,forward")), dict)      # waf not final: the request went through
+        self.assertEqual(n(alb_line(host="v2.shop.example.org"))["adf_asset"], "shop")       # wildcard: subdomains
+        self.assertEqual(n(alb_line(host="notshop.example.org"))["adf_asset"], "app-a")      # not a subdomain: default
+        self.assertEqual(n(alb_line(host="app.example.org"))["adf_asset"], "app-a")          # unmapped host: default
+        d = Detector(loads(TEST_CFG + self.SHARED))
+        f = d.feed(rej[1])[0]
+        self.assertEqual((f.asset["name"], f.category, f.detections[0]["rule"], f.features["waf_action"]),
+                         ("shop", "attack-attempt", "waf:alb:waf-reject", "BLOCK"))
+        control = {k: v for k, v in rej[0].items() if k != "adf_asset"}     # without the name, IP order decides
+        self.assertEqual(Detector(loads(TEST_CFG + self.SHARED)).feed(control)[0].asset["name"], "app-a")
+
+    # -- WAF verdicts ---------------------------------------------------------------------------------------------------
+    def test_aws_waf_block_count_allow_and_alerts_only(self):
+        from adf.accesslog import Normalizer
+        a = self.assets()
+        n = Normalizer({"name": "waf", "format": "aws-waf"}, a["app-a"], a)
+        grp = {"ruleGroupId": "AWS#AWSManagedRulesSQLiRuleSet", "terminatingRule": {"ruleId": "SQLi_QUERYARGUMENTS", "action": "BLOCK"},
+               "nonTerminatingMatchingRules": [{"ruleId": "GenericLFI", "action": "COUNT"}]}
+        blk = n(aws_waf("BLOCK", "AWS-SQLi", groups=[grp], args="id=1' OR '1'='1"))
+        h, al = blk
+        self.assertEqual((h["http"]["url"], h["http"]["http_user_agent"], h["http"]["hostname"], h["timestamp"][:19]),
+                         ("/search?id=1' OR '1'='1", "sqlmap/1.9", "app.example.org", "2026-12-07T07:00:00"))
+        w = al["alert"]["waf"]
+        self.assertEqual((w["action"], w["rule"], w["group"], w["matched"]), ("BLOCK", "SQLi_QUERYARGUMENTS", "AWS-SQLi",
+                                                                             ["SQLi_QUERYARGUMENTS", "GenericLFI"]))
+        cnt = n(aws_waf(ntm=[{"ruleId": "TestRule", "action": "COUNT"}]))[1]["alert"]["waf"]
+        self.assertEqual((cnt["action"], cnt["rule"]), ("COUNT", "TestRule"))
+        self.assertIsInstance(n(aws_waf()), dict)                                       # ALLOW, no match
+        self.assertIsInstance(n(aws_waf(ntm=[{"ruleId": "captcha-rule", "action": "CAPTCHA"}])), dict)  # valid token
+        self.assertIsInstance(n(aws_waf("BLOCK", "Default_Action")), dict)              # default deny is not a rule match
+        only = Normalizer({"name": "waf", "format": "aws-waf", "alerts_only": True}, a["app-a"], a)
+        self.assertEqual(only(aws_waf()), [])
+        self.assertEqual(only(aws_waf("BLOCK", "AWS-SQLi", groups=[grp]))["event_type"], "alert")
+        self.assertIsNone(n("not json"))
+
+    def test_cloudflare_firewall_events(self):
+        from adf.accesslog import Normalizer
+        a = self.assets()
+        n = Normalizer({"name": "cf", "format": "cloudflare-firewall", "waf_severity": "high"}, a["app-a"], a)
+        ev = {"Datetime": int(T0.timestamp()) * 10**9, "Action": "block", "ClientIP": "203.0.113.10",
+              "ClientRequestHost": "app.example.org", "ClientRequestMethod": "GET", "ClientRequestPath": "/wp-login.php",
+              "ClientRequestQuery": "?x=1", "ClientRequestUserAgent": "Nuclei - Open-source project", "RuleID": "100015",
+              "Source": "firewallmanaged", "Description": "WordPress login probe", "EdgeResponseStatus": 403}
+        h, al = n(json.dumps(ev))
+        self.assertEqual((h["timestamp"][:19], h["http"]["url"], h["http"]["status"]), ("2026-12-07T07:00:00", "/wp-login.php?x=1", 403))
+        self.assertEqual((al["alert"]["signature"], al["alert"]["metadata"]["adf_severity"]),
+                         ("WAF block: 100015 - WordPress login probe", ["high"]))
+        for passed in ("challengesolved", "jschallengebypassed", "allow"):
+            self.assertIsInstance(n(json.dumps({**ev, "Action": passed})), dict)
+        self.assertEqual(len(n(json.dumps({**ev, "Action": "managedchallenge", "Datetime": "2026-12-07T07:00:00Z"}))), 2)
+
+    def test_generic_json_reaches_header_lists_and_maps_waf_fields(self):
+        from adf.accesslog import Normalizer
+        a = self.assets()
+        spec = {"name": "gw", "format": "json", "fields": {"ts": "t", "src": "peer", "method": "req.m", "uri": "req.path",
+                                                           "ua": "req.headers.User-Agent", "waf_rule": "hits.0.id",
+                                                           "waf_msg": "hits.0.msg"}}
+        n = Normalizer(spec, a["app-a"], a)
+        base = {"t": "2026-12-07T07:00:00Z", "peer": "203.0.113.11", "req": {"m": "GET", "path": "/admin",
+                                                                            "headers": [{"name": "user-agent", "value": "ffuf/2.1"}]}}
+        h, al = n(json.dumps({**base, "hits": [{"id": "942100", "msg": "SQL injection"}]}))
+        self.assertEqual((h["http"]["http_user_agent"], al["alert"]["waf"]["action"], al["alert"]["signature"]),
+                         ("ffuf/2.1", "match", "WAF match: 942100 - SQL injection"))
+        self.assertIsInstance(n(json.dumps(base)), dict)
+
+    def test_access_log_new_keys_are_validated(self):
+        ok = TEST_CFG + ('[[access_log]]\nname = "edge"\npath = "/var/log/containers/ingress-*.log"\nasset = "app-a"\n'
+                         'wrap = "cri"\nstreams = ["stdout"]\nhosts = { "shop.example.org" = "app-b", "*.example.org" = "app-a" }\n'
+                         'waf_severity = "high"\nalerts_only = false\nmax_gz_mb = 64\nrescan_s = 2\nmax_open = 128\n')
+        self.assertEqual(loads(ok)["access_log"][0]["wrap"], "cri")
+        base = TEST_CFG + '[[access_log]]\nname = "edge"\npath = "/x"\nasset = "app-a"\n'
+        for bad in ('wrap = "podman"', 'streams = ["stdin"]', 'streams = []', 'hosts = { "a.example.org" = "nope" }',
+                    'hosts = { "a*.example.org" = "app-a" }', 'waf_severity = "urgent"', 'alerts_only = "yes"',
+                    'max_gz_mb = 0', 'rescan_s = -1'):
+            with self.subTest(bad=bad), self.assertRaises(ConfigError):
+                loads(base + bad + "\n")
+
+    def test_engine_reports_and_checkpoints_glob_inputs(self):
+        d = str(self.tmp())
+        p = Path(d)
+        with gzip.open(p / "x.log.gz", "wt") as g:
+            g.write("not json\n")
+        eng = Engine(test_cfg(state_dir=d), [], sync=True)
+        f = self.follower(str(p / "*.gz"), from_start=True)
+        eng.followers = {"access:lb": f}
+        it = self.follow(f)
+        drain(it)
+        st, cp = eng.status()["inputs"]["access:lb"], eng.checkpoint()["positions"]["access:lb"]
+        self.assertEqual((st["bad_lines"], st["gz_read"], st["gz_errors"]), (1, 1, 0))
+        self.assertEqual((cp["glob"], len(cp["gz_done"])), (str(p / "*.gz"), 1))
 
 
 if __name__ == "__main__":

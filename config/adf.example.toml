@@ -31,9 +31,20 @@ ports = [443]
 cidr = "10.0.50.0/24"
 label = "authorised-scanner-range"
 
-# Reverse-proxy / gateway access logs (optional, repeatable): decrypted traffic Suricata cannot see behind TLS.
-# Each line becomes an HTTP record for `asset`: fingerprints, recon, campaigns and auth abuse apply; signature rules
-# (attempt / success) still need Suricata. format: nginx-json | envoy-json | alb | json (with `fields`).
+# Reverse-proxy / load balancer / WAF logs (optional, repeatable): decrypted traffic Suricata cannot see behind TLS.
+# Each line becomes an HTTP record: fingerprints, recon, campaigns and auth abuse apply; Suricata's signature rules
+# (attempt / success) do not. A WAF verdict that blocked, challenged or counted a request becomes an attack-attempt
+# finding (severity `waf_severity`, default medium) that also counts toward campaigns.
+#   format     nginx-json | envoy-json | alb | aws-waf | cloudflare-firewall | json (with `fields`)
+#   path       one file, or a glob ("*", "?", "[...]", "**" recurses): every matching file is followed, rotated
+#              files are continued by inode, and *.gz files are read once (max_gz_mb decompressed, default 1024)
+#   wrap       none | cri (Kubernetes / containerd container logs) | docker (json-file driver); streams = ["stdout"]
+#              keeps only the access log when errors go to stderr
+#   hosts      request host -> [[asset]] name ("*.example.org" = subdomains); other hosts go to `asset`
+#   alerts_only = true   only the WAF alerts, for a WAF log next to the access log of the same front door
+#              (otherwise every request is counted twice)
+# Cloud logs are read from local files: ADF does not pull from S3, CloudWatch, Logpush or other APIs. Sync them first
+# (e.g. `aws s3 sync`) and point a glob at the copy.
 # [[access_log]]
 # name = "edge"
 # path = "/var/log/nginx/access.json"
@@ -41,6 +52,28 @@ label = "authorised-scanner-range"
 # asset = "web-app"
 # start_at = "end"
 # fields = { user = "remote_user" }        # override or add field names (dotted keys reach into nested JSON)
+#
+# [[access_log]]                           # Kubernetes ingress-nginx with a JSON log-format, read on the node
+# name = "ingress"                         # (check the container log names on your nodes)
+# path = "/var/log/containers/ingress-nginx-controller-*.log"
+# format = "nginx-json"
+# wrap = "cri"
+# streams = ["stdout"]
+# asset = "web-app"
+# hosts = { "api.example.org" = "web-app" }
+#
+# [[access_log]]                           # AWS ALB access logs synced from S3 (*.log.gz, one per node every 5 min)
+# name = "alb"
+# path = "/var/lib/adf/alb/**/*.log.gz"
+# format = "alb"
+# asset = "web-app"
+#
+# [[access_log]]                           # AWS WAF logs (JSON lines, plain or *.gz) next to the ALB log above:
+# name = "waf"                             # only the verdicts
+# path = "/var/lib/adf/waf/**/*"
+# format = "aws-waf"
+# asset = "web-app"
+# alerts_only = true
 
 # adf-honeypot input (optional). Every decoy contact becomes a "deception" finding; a source that touched the decoy is
 # flagged on its findings against real assets (source.honeypot_contact_utc). ADF's user needs read access (group adfhp).
