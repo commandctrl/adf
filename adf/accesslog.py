@@ -20,9 +20,12 @@ Formats (field names checked against each vendor's documentation on 2026-12-14):
                           Actions that let the visitor through (allow, bypass, ...solved, ...bypassed) are requests
                           only; every other action is an alert.
   modsecurity             ModSecurity v3 JSON audit log (SecAuditLogFormat JSON; checked on ModSecurity 3.0.14 +
-                          OWASP CRS 3.3.8). The rule is the first matched rule that is not a CRS scoring or correlation
-                          rule; BLOCK when CRS's blocking evaluation fired with the engine on, DETECT in DetectionOnly.
-                          time_stamp has no zone and is read as UTC: run the WAF host in UTC.
+                          OWASP CRS 3.3.8). An alert when CRS's blocking evaluation fired (949110 / 959100) or a
+                          rule of severity CRITICAL or worse matched; a WARNING / NOTICE alone
+                          (protocol checks such as 920350 "Host header is a numeric IP address") is not one. The rule
+                          named is the most severe match, never a CRS scoring or correlation rule. BLOCK / MATCH with
+                          the engine on, DETECT in DetectionOnly. time_stamp has no zone and is read as UTC: run the
+                          WAF host in UTC.
   json                    any JSON log, mapped with `fields`.
 
 `fields` maps our names (see NAMES) to the log's keys. Dotted keys reach into nested JSON; a number indexes a list;
@@ -251,16 +254,28 @@ def _modsecurity(rec: dict) -> dict:
            "status": resp.get("http_code"), "ua": _ci(hdrs, "user-agent"), "host": _ci(hdrs, "host"),
            "xff": _ci(hdrs, "x-forwarded-for")}
     msgs = [m for m in (t.get("messages") or [])[:100] if isinstance(m, dict) and isinstance(m.get("details"), dict)]
-    ids = [(str(m["details"].get("ruleId") or ""), m) for m in msgs]
-    hits = [(i, m) for i, m in ids if i and i not in CRS_SCORE_RULES]
-    first = hits[0] if hits else next(((i, m) for i, m in ids if i), None)
-    if first:
-        fired = {i for i, _ in ids}
-        engine = str(prod.get("secrules_engine") or "")
-        action = ("BLOCK" if CRS_BLOCKING & fired else "MATCH") if engine == "Enabled" else "DETECT"
-        out["waf"] = {"action": action, "rule": first[0], "msg": first[1].get("message"),
-                      "matched": [i for i, _ in hits][:10]}
+    ids = [(str(m["details"].get("ruleId") or ""), m, _modsec_severity(m["details"].get("severity"))) for m in msgs]
+    hits = [h for h in ids if h[0] and h[0] not in CRS_SCORE_RULES]
+    fired = {h[0] for h in ids}
+    engine = str(prod.get("secrules_engine") or "")
+    blocked = bool(CRS_BLOCKING & fired)  # not "a 403": the application behind the WAF answers 403 too (measured)
+    serious = [h for h in hits if h[2] <= MODSEC_ALERT_SEVERITY]
+    if blocked or serious:                # a WARNING / NOTICE alone (e.g. CRS 920350, numeric Host) is no attack
+        pool = serious or hits or [h for h in ids if h[0]]
+        rule, m, _ = min(pool, key=lambda h: h[2])     # most severe; the first of equals
+        action = ("BLOCK" if blocked else "MATCH") if engine == "Enabled" else "DETECT"
+        out["waf"] = {"action": action, "rule": rule, "msg": m.get("message"), "matched": [h[0] for h in hits][:10]}
     return out
+
+
+MODSEC_ALERT_SEVERITY = 2                  # CRITICAL or worse (ModSecurity / syslog levels: 0 EMERGENCY .. 7 DEBUG)
+_MODSEC_LEVELS = {"EMERGENCY": 0, "ALERT": 1, "CRITICAL": 2, "ERROR": 3, "WARNING": 4, "NOTICE": 5, "INFO": 6, "DEBUG": 7}
+
+
+def _modsec_severity(v) -> int:
+    """'2' or 'CRITICAL' -> 2; unknown -> 9 (least severe)."""
+    s = str(v or "").strip().upper()
+    return int(s) if s.isdigit() else _MODSEC_LEVELS.get(s, 9)
 
 
 class Normalizer:

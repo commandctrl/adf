@@ -1188,20 +1188,23 @@ class CloudInputTests(unittest.TestCase):
                 "response": {"body": "", "http_code": code, "headers": {}},
                 "producer": {"modsecurity": "ModSecurity v3.0.14 (Linux)", "connector": "ModSecurity-nginx v1.0.3",
                              "secrules_engine": engine, "components": ["OWASP_CRS/3.3.8"]},
-                "messages": [{"message": m, "details": {"ruleId": r, "match": "attacker text", "data": "attacker text"}}
-                             for r, m in msgs]}})
+                "messages": [{"message": m, "details": {"ruleId": r, "severity": s, "match": "attacker text",
+                                                        "data": "attacker text"}} for r, m, s in msgs]}})
         n = Normalizer({"name": "modsec", "format": "modsecurity", "hosts": {"shop.example.org": "shop"}}, a["app-a"], a)
-        blocked = [("942100", "SQL Injection Attack Detected via libinjection"),
-                   ("949110", "Inbound Anomaly Score Exceeded (Total Score: 5)"), ("980130", "correlation")]
+        numeric_host = ("920350", "Host header is a numeric IP address", "4")      # WARNING: on every IP-addressed request
+        blocked = [numeric_host, ("942100", "SQL Injection Attack Detected via libinjection", "2"),
+                   ("949110", "Inbound Anomaly Score Exceeded (Total Score: 8)", "2"), ("980130", "correlation", "0")]
         h, al = n(tx(blocked))
         self.assertEqual((h["timestamp"][:19], h["http"]["http_user_agent"], h["adf_asset"], h["http"]["status"]),
                          ("2026-12-07T07:00:00", "sqlmap/1.9", "shop", 403))   # lowercase header names found too
         w = al["alert"]["waf"]
-        self.assertEqual((w["action"], w["rule"], w["matched"]), ("BLOCK", "942100", ["942100"]))
+        self.assertEqual((w["action"], w["rule"], w["matched"]), ("BLOCK", "942100", ["920350", "942100"]))  # most severe
         self.assertEqual(al["alert"]["signature"], "WAF BLOCK: 942100 - SQL Injection Attack Detected via libinjection")
         self.assertNotIn("attacker text", json.dumps(al))
         self.assertEqual(n(tx(blocked, engine="DetectionOnly", code=200))[1]["alert"]["waf"]["action"], "DETECT")
-        self.assertEqual(n(tx([("920350", "Host header is a numeric IP address")]))[1]["alert"]["waf"]["action"], "MATCH")
+        self.assertIsInstance(n(tx([numeric_host], code=200)), dict)  # a protocol WARNING alone is not an attack
+        lfi = n(tx([numeric_host, ("930130", "Restricted File Access Attempt", "CRITICAL")], code=200))[1]["alert"]["waf"]
+        self.assertEqual((lfi["action"], lfi["rule"]), ("MATCH", "930130"))          # severity names work too
         self.assertIsInstance(n(tx([], code=502)), dict)             # logged for its status only: a request, no alert
 
     def test_generic_json_reaches_header_lists_and_maps_waf_fields(self):
