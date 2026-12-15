@@ -19,6 +19,10 @@ Formats (field names checked against each vendor's documentation on 2026-12-14):
   cloudflare-firewall     Cloudflare Logpush firewall_events dataset (JSON), one line per security rule that acted.
                           Actions that let the visitor through (allow, bypass, ...solved, ...bypassed) are requests
                           only; every other action is an alert.
+  modsecurity             ModSecurity v3 JSON audit log (SecAuditLogFormat JSON; checked on ModSecurity 3.0.14 +
+                          OWASP CRS 3.3.8). The rule is the first matched rule that is not a CRS scoring or correlation
+                          rule; BLOCK when CRS's blocking evaluation fired with the engine on, DETECT in DetectionOnly.
+                          time_stamp has no zone and is read as UTC: run the WAF host in UTC.
   json                    any JSON log, mapped with `fields`.
 
 `fields` maps our names (see NAMES) to the log's keys. Dotted keys reach into nested JSON; a number indexes a list;
@@ -53,7 +57,10 @@ PRESETS = {
     "alb": {},
     "aws-waf": {},
     "cloudflare-firewall": {},
+    "modsecurity": {},
 }
+CRS_BLOCKING = frozenset({"949110", "959100"})                      # CRS 3.3 inbound / outbound blocking evaluation
+CRS_SCORE_RULES = CRS_BLOCKING | {"980130", "980140"}               # ... and correlation: not the detection itself
 FORMATS = tuple(PRESETS)
 NAMES = ("ts", "src", "method", "uri", "query", "status", "ua", "xff", "host", "bytes", "user", "ctype", "redirect",
          "waf_action", "waf_rule", "waf_msg")
@@ -75,13 +82,24 @@ def _header(items: list, name: str):
     return None
 
 
+def _ci(d: dict, name: str):
+    """d[name], else the first key equal to name ignoring case (header names are logged as each client sent them)."""
+    if name in d:
+        return d[name]
+    n = name.lower()
+    for k, v in list(d.items())[:200]:
+        if str(k).lower() == n:
+            return v
+    return None
+
+
 def _get(rec: dict, key: str):
     if key in rec:                                   # literal keys first (":path", "x-envoy-original-path")
         return rec[key]
     cur = rec
     for part in key.split("."):
         if isinstance(cur, dict):
-            cur = cur.get(part)
+            cur = _ci(cur, part)
         elif isinstance(cur, list):
             if part.isdigit():
                 cur = cur[int(part)] if int(part) < len(cur) else None
@@ -115,9 +133,11 @@ def _ts(v) -> datetime | None:
     if not isinstance(v, str):
         return None
     s = v.strip()
-    for fmt in ("%d/%b/%Y:%H:%M:%S %z",):          # nginx $time_local
+    for fmt in ("%d/%b/%Y:%H:%M:%S %z",             # nginx $time_local
+                "%a %b %d %H:%M:%S %Y"):            # ctime, no zone (ModSecurity time_stamp): read as UTC
         try:
-            return datetime.strptime(s, fmt)
+            dt = datetime.strptime(s, fmt)
+            return dt if dt.tzinfo else dt.replace(tzinfo=timezone.utc)
         except ValueError:
             pass
     try:
@@ -219,6 +239,30 @@ def _cloudflare(rec: dict) -> dict:
     return out
 
 
+def _modsecurity(rec: dict) -> dict:
+    """ModSecurity v3 JSON audit record ({"transaction": {...}}). messages[].details.match / data hold request
+    content and are not used."""
+    def obj(d, k):
+        return d.get(k) if isinstance(d.get(k), dict) else {}
+    t = obj(rec, "transaction")
+    req, resp, prod = obj(t, "request"), obj(t, "response"), obj(t, "producer")
+    hdrs = obj(req, "headers")
+    out = {"ts": t.get("time_stamp"), "src": t.get("client_ip"), "method": req.get("method"), "uri": req.get("uri"),
+           "status": resp.get("http_code"), "ua": _ci(hdrs, "user-agent"), "host": _ci(hdrs, "host"),
+           "xff": _ci(hdrs, "x-forwarded-for")}
+    msgs = [m for m in (t.get("messages") or [])[:100] if isinstance(m, dict) and isinstance(m.get("details"), dict)]
+    ids = [(str(m["details"].get("ruleId") or ""), m) for m in msgs]
+    hits = [(i, m) for i, m in ids if i and i not in CRS_SCORE_RULES]
+    first = hits[0] if hits else next(((i, m) for i, m in ids if i), None)
+    if first:
+        fired = {i for i, _ in ids}
+        engine = str(prod.get("secrules_engine") or "")
+        action = ("BLOCK" if CRS_BLOCKING & fired else "MATCH") if engine == "Enabled" else "DETECT"
+        out["waf"] = {"action": action, "rule": first[0], "msg": first[1].get("message"),
+                      "matched": [i for i, _ in hits][:10]}
+    return out
+
+
 class Normalizer:
     """One [[access_log]] entry -> callable(raw line or dict) -> an eve-like http record; a list (the request and its
     WAF alert); [] (nothing to report, alerts_only); or None (unusable line)."""
@@ -269,6 +313,8 @@ class Normalizer:
             return _aws_waf(raw)
         if self.format == "cloudflare-firewall":
             return _cloudflare(raw)
+        if self.format == "modsecurity":
+            return _modsecurity(raw)
         out = {k: _pick(raw, self.fields.get(k, [])) for k in NAMES}
         if out.get("waf_rule") not in (None, ""):
             action = str(out.get("waf_action") or "match")

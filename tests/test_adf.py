@@ -1170,6 +1170,35 @@ class CloudInputTests(unittest.TestCase):
             self.assertIsInstance(n(json.dumps({**ev, "Action": passed})), dict)
         self.assertEqual(len(n(json.dumps({**ev, "Action": "managedchallenge", "Datetime": "2026-12-07T07:00:00Z"}))), 2)
 
+    def test_modsecurity_json_audit_log(self):
+        """Structure as written by ModSecurity 3.0.14 + CRS 3.3.8 (lab, 2026-12-15); values synthetic."""
+        from adf.accesslog import Normalizer
+        a = self.assets()
+        def tx(msgs, engine="Enabled", code=403, headers=None):
+            return json.dumps({"transaction": {
+                "client_ip": "203.0.113.12", "time_stamp": "Mon Dec  7 07:00:00 2026", "server_id": "x",
+                "client_port": 40000, "host_ip": "192.0.2.10", "host_port": 443, "unique_id": "u1",
+                "request": {"method": "GET", "http_version": 1.1, "uri": "/rest/products/search?q=1%27%20OR%201%3D1--",
+                            "headers": headers or {"host": "shop.example.org", "user-agent": "sqlmap/1.9"}},
+                "response": {"body": "", "http_code": code, "headers": {}},
+                "producer": {"modsecurity": "ModSecurity v3.0.14 (Linux)", "connector": "ModSecurity-nginx v1.0.3",
+                             "secrules_engine": engine, "components": ["OWASP_CRS/3.3.8"]},
+                "messages": [{"message": m, "details": {"ruleId": r, "match": "attacker text", "data": "attacker text"}}
+                             for r, m in msgs]}})
+        n = Normalizer({"name": "modsec", "format": "modsecurity", "hosts": {"shop.example.org": "shop"}}, a["app-a"], a)
+        blocked = [("942100", "SQL Injection Attack Detected via libinjection"),
+                   ("949110", "Inbound Anomaly Score Exceeded (Total Score: 5)"), ("980130", "correlation")]
+        h, al = n(tx(blocked))
+        self.assertEqual((h["timestamp"][:19], h["http"]["http_user_agent"], h["adf_asset"], h["http"]["status"]),
+                         ("2026-12-07T07:00:00", "sqlmap/1.9", "shop", 403))   # lowercase header names found too
+        w = al["alert"]["waf"]
+        self.assertEqual((w["action"], w["rule"], w["matched"]), ("BLOCK", "942100", ["942100"]))
+        self.assertEqual(al["alert"]["signature"], "WAF BLOCK: 942100 - SQL Injection Attack Detected via libinjection")
+        self.assertNotIn("attacker text", json.dumps(al))
+        self.assertEqual(n(tx(blocked, engine="DetectionOnly", code=200))[1]["alert"]["waf"]["action"], "DETECT")
+        self.assertEqual(n(tx([("920350", "Host header is a numeric IP address")]))[1]["alert"]["waf"]["action"], "MATCH")
+        self.assertIsInstance(n(tx([], code=502)), dict)             # logged for its status only: a request, no alert
+
     def test_generic_json_reaches_header_lists_and_maps_waf_fields(self):
         from adf.accesslog import Normalizer
         a = self.assets()
