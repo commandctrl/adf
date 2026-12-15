@@ -12,14 +12,16 @@ from __future__ import annotations
 
 import glob
 import gzip
+import hashlib
 import json
 import os
 import stat
 import time
 import zlib
-from collections import deque
+from collections import OrderedDict, deque
 
 MAX_LINE = 4 * 1024 * 1024
+FP_LEN, FP_MIN, MAX_FPS = 1024, 64, 4096   # content fingerprint: first FP_LEN bytes (files under FP_MIN: none)
 SKIP = object()       # a well-formed line that yields no record (part of a split entry, another stream)
 STREAMS = ("stdout", "stderr")
 
@@ -200,7 +202,9 @@ class GlobFollower:
 
     Files are tracked by identity (device + inode), so a rotated file that shows up under another matching name is
     continued, not read twice, and a file that stops matching is read to its end before it is closed. Plain files
-    are tailed. `*.gz` files are read once, whole, after they stop changing for `settle_s` (object-storage deliveries
+    are tailed. A file that is a copy of content already read (logrotate copytruncate, or a compressed rotation
+    such as access.log.2.gz) is recognised by a fingerprint of its first bytes and continued where that content
+    was left, instead of read again. `*.gz` files are read once, whole, after they stop changing for `settle_s` (object-storage deliveries
     are complete files), with `max_gz_bytes` of decompressed data per file at most (compression bombs). At most
     `max_open` plain files are followed at once; the rest are counted in `stats["over_open_limit"]`.
 
@@ -218,7 +222,14 @@ class GlobFollower:
         r = resume if isinstance(resume, dict) and isinstance(resume.get("files"), dict) else None
         self._resume_files = dict(r["files"]) if r else None
         self._resume_gz = set(r.get("gz_done") or []) if r else None
-        self.files: dict = {}                 # identity -> {"path", "f", "offset", "buf", "unwrap", "gone"}
+        self.fps: OrderedDict = OrderedDict()   # (n, sha256 of a content's first n bytes) -> bytes read of it
+        for item in ((r or {}).get("fps") or [])[-MAX_FPS:]:
+            try:
+                n, digest, off = item
+                self.fps[(int(n), str(digest))] = int(off)
+            except (TypeError, ValueError):
+                continue
+        self.files: dict = {}                 # identity -> {"path", "f", "offset", "buf", "unwrap", "gone", "fp"}
         self.gz_done: dict = {}               # identity of a finished gz file -> path
         self.gz_queue: deque = deque()
         self._queued: set = set()
@@ -227,7 +238,7 @@ class GlobFollower:
         self.bad_lines = 0
         self.last_record = 0.0
         self.stats = {"files_followed": 0, "over_open_limit": 0, "gz_read": 0, "gz_truncated": 0, "gz_errors": 0,
-                      "unreadable": 0}
+                      "unreadable": 0, "copies_continued": 0, "gz_continued": 0}
 
     def stop(self):
         self.stopped = True
@@ -235,7 +246,36 @@ class GlobFollower:
     @property
     def pos(self) -> dict:
         return {"glob": self.pattern, "files": {i: e["offset"] for i, e in self.files.items()},
-                "gz_done": list(self.gz_done)[-50000:]}
+                "gz_done": list(self.gz_done)[-50000:], "fps": [[n, d, off] for (n, d), off in self.fps.items()]}
+
+    # ---- content fingerprints (rotation by copy or compression) ---------------------------------------------------
+    def _seen_offset(self, head: bytes) -> int:
+        """How much of the content that starts with `head` was already read (0 if unknown)."""
+        for n in sorted({k[0] for k in self.fps}, reverse=True):
+            if len(head) >= n:
+                off = self.fps.get((n, hashlib.sha256(head[:n]).hexdigest()))
+                if off is not None:
+                    return off
+        return 0
+
+    def _note_progress(self, ent: dict) -> None:
+        """Record how far this file's content has been read, keyed by a fingerprint of its first bytes."""
+        if ent["fp"] is None or ent["fp"][0] < FP_LEN:
+            f = ent["f"]
+            here = f.tell()
+            f.seek(0)
+            head = f.read(FP_LEN)
+            f.seek(here)
+            if len(head) < FP_MIN:
+                return
+            key = (len(head), hashlib.sha256(head).hexdigest())
+            if ent["fp"] is not None and ent["fp"] != key:
+                self.fps.pop(ent["fp"], None)
+            ent["fp"] = key
+        self.fps[ent["fp"]] = ent["offset"]
+        self.fps.move_to_end(ent["fp"])
+        while len(self.fps) > MAX_FPS:
+            self.fps.popitem(last=False)
 
     @staticmethod
     def _identity(st, gz: bool, path: str) -> str:
@@ -295,11 +335,17 @@ class GlobFollower:
                     f.close()                 # replaced between stat and open: pick it up on the next scan
                     present.discard(ident)
                     continue
+                if off == 0 and self.fps:     # a copy of content already read (copytruncate): continue it
+                    off = min(self._seen_offset(f.read(FP_LEN)), st.st_size)
+                    self.stats["copies_continued"] += bool(off)
                 f.seek(off)
             except OSError:
                 self.stats["unreadable"] += 1
                 continue
-            self.files[ident] = {"path": p, "f": f, "offset": off, "buf": b"", "unwrap": self._unwrapper(), "gone": False}
+            ent = {"path": p, "f": f, "offset": off, "buf": b"", "unwrap": self._unwrapper(), "gone": False, "fp": None}
+            self.files[ident] = ent
+            if off:
+                self._note_progress(ent)      # skipped history counts as read for later copies of it
         for ident, ent in self.files.items():
             if ident not in present:
                 ent["gone"] = True            # rotated away or deleted: read to its end, then close
@@ -337,7 +383,7 @@ class GlobFollower:
                     size = None
                 if size is not None and size < f.tell():      # truncated in place (copytruncate)
                     f.seek(0)
-                    ent["buf"], ent["offset"] = b"", 0
+                    ent["buf"], ent["offset"], ent["fp"] = b"", 0, None
                     continue
                 if ent["gone"]:
                     f.close()
@@ -351,6 +397,7 @@ class GlobFollower:
                 continue
             line, ent["buf"] = ent["buf"] + line, b""
             ent["offset"] = f.tell()
+            self._note_progress(ent)
             n += 1
             yield from self._emit(line, ent["unwrap"])
 
@@ -358,6 +405,9 @@ class GlobFollower:
         done, total, unwrap = False, 0, self._unwrapper()
         try:
             with gzip.open(path, "rb") as g:
+                total = self._seen_offset(g.read(FP_LEN)) if self.fps else 0
+                self.stats["gz_continued"] += bool(total)     # a compressed rotation of content already read
+                g.seek(total)                 # rewinds, then decompresses up to the first unread byte
                 while not self.stopped:
                     line = g.readline(MAX_LINE + 1)
                     if not line:
@@ -390,6 +440,10 @@ class GlobFollower:
                     first = False
                     next_scan = time.monotonic() + self.rescan_s
                 busy = False
+                for ident in list(self.files):            # plain files first: what is still unread in an open
+                    for rec in self._read_plain(ident, self.burst):   # file counts before a compressed copy of it
+                        busy = True
+                        yield rec
                 if self._gz_iter is None and self.gz_queue:
                     ident, path = self.gz_queue.popleft()
                     self._gz_iter = self._read_gz(ident, path)
@@ -401,10 +455,6 @@ class GlobFollower:
                             self._gz_iter = None
                             busy = True
                             break
-                        busy = True
-                        yield rec
-                for ident in list(self.files):
-                    for rec in self._read_plain(ident, self.burst):
                         busy = True
                         yield rec
                 if not busy:

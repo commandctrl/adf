@@ -1007,6 +1007,65 @@ class CloudInputTests(unittest.TestCase):
         it2 = self.follow(self.follower(str(p / "*.log*"), resume=pos))
         self.assertEqual(sorted(r["n"] for r in drain(it2)), [2, 3, 11])   # nothing skipped, nothing repeated
 
+    @staticmethod
+    def lines(a, b):
+        return "".join(json.dumps({"n": i, "pad": "x" * 40}) + "\n" for i in range(a, b))   # >= 64 bytes by line 2
+
+    @staticmethod
+    def compress(src: Path):
+        with open(src, "rb") as s, gzip.open(str(src) + ".gz", "wb") as g:
+            g.write(s.read())
+        os.remove(src)
+
+    @unittest.skipIf(os.name == "nt", "Windows cannot rename a file that another handle holds open")
+    def test_compressed_rotation_continues_instead_of_rereading(self):
+        p = self.tmp()
+        log = p / "access.log"
+        f = self.follower(str(p / "access.log*"), from_start=True)
+        it = self.follow(f)
+        log.write_text(self.lines(0, 3))
+        self.assertEqual([r["n"] for r in drain(it)], [0, 1, 2])
+        os.replace(log, p / "access.log.1")                     # logrotate: rename ...
+        with open(p / "access.log.1", "a") as h:
+            h.write(self.lines(3, 4))                           # ... the server writes once more before reopening
+        log.write_text(self.lines(4, 5))
+        self.compress(p / "access.log.1")                       # ... then compress (access.log.1.gz, new inode)
+        self.assertEqual(sorted(r["n"] for r in drain(it)), [3, 4])   # nothing twice, nothing lost
+        self.assertEqual(f.stats["gz_continued"], 1)
+
+    def test_copytruncate_copy_is_not_read_again(self):
+        p = self.tmp()
+        log = p / "access.log"
+        log.write_text(self.lines(0, 3))
+        f = self.follower(str(p / "access.log*"), from_start=True)
+        it = self.follow(f)
+        self.assertEqual([r["n"] for r in drain(it)], [0, 1, 2])
+        with open(log, "a") as h:
+            h.write(self.lines(3, 4))                           # not read yet when logrotate copies
+        with open(log, "rb") as s, open(p / "access.log.1", "wb") as c:
+            c.write(s.read())                                   # copytruncate: copy ...
+        with open(log, "w") as h:
+            h.write(self.lines(5, 6))                           # ... truncate in place; the server keeps writing
+        self.assertEqual(sorted(r["n"] for r in drain(it)), [3, 5])
+        self.assertEqual(f.stats["copies_continued"], 1)
+
+    def test_fingerprints_survive_a_restart(self):
+        p = self.tmp()
+        log = p / "access.log"
+        log.write_text(self.lines(0, 3))
+        f1 = self.follower(str(p / "access.log*"), from_start=True)
+        it = self.follow(f1)
+        self.assertEqual([r["n"] for r in drain(it)], [0, 1, 2])
+        pos = json.loads(json.dumps(f1.pos))
+        it.close()                                              # ADF stops; logrotate runs while it is down
+        os.replace(log, p / "access.log.1")
+        with open(p / "access.log.1", "a") as h:
+            h.write(self.lines(3, 4))
+        log.write_text(self.lines(4, 5))
+        self.compress(p / "access.log.1")
+        it2 = self.follow(self.follower(str(p / "access.log*"), resume=pos))
+        self.assertEqual(sorted(r["n"] for r in drain(it2)), [3, 4])
+
     def test_gz_bomb_is_capped_and_bad_gz_is_counted(self):
         d = str(self.tmp())
         p = Path(d)
