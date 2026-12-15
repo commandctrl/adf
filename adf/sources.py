@@ -35,10 +35,11 @@ class Unwrap:
 
     cri     `<RFC 3339Nano time> <stdout|stderr> <tags> <content>`; tags are ':'-delimited, P = partial (the entry
             continues on the next line of the same stream), F = full (Kubernetes CRI logging design,
-            kubelet-cri-logging.md). Pieces of a split entry are joined without a separator.
+            kubelet-cri-logging.md). Pieces of a split entry are joined without a separator. Measured with conmon
+            2.1.13 (podman 5.7 k8s-file, the writer CRI-O uses): a 40 KB line came as 4 x P + 1 x F of 8 KiB.
     docker  json-file driver: {"log": "<content>\\n", "stream": "stdout", "time": "..."} (Docker docs). A "log" value
-            without its trailing newline is treated as continued in the next entry (inferred: the json-file page does
-            not describe how long lines are split).
+            without its trailing newline is continued in the next entry. Measured with Docker 29.1: a 40 KB line came
+            as entries of 16384, 16384 and 7433 bytes, only the last ending in a newline.
     Lines of a stream not in `streams` are skipped, so an access log on stdout is not mixed with stderr errors.
     """
     KINDS = ("cri", "docker")
