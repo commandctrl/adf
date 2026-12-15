@@ -863,6 +863,11 @@ class ImprovementTests(unittest.TestCase):
         self.assertEqual((ab["src_ip"], ab["http"]["http_method"], ab["http"]["url"], ab["http"]["status"]),
                          ("203.0.113.7", "POST", "/protocol/openid-connect/token", 403))
         self.assertIsNone(Normalizer({"name": "x", "format": "nginx-json"}, asset)("not json"))
+        rej = Normalizer({"name": "edge", "format": "nginx-json"}, asset)(json.dumps(      # nginx 400 before parsing
+            {"time_iso8601": "2026-12-07T07:00:04+00:00", "remote_addr": "203.0.113.5", "request_method": "GET",
+             "request_uri": "", "status": "400", "http_user_agent": ""}))
+        self.assertEqual((rej["src_ip"], rej["http"]["status"], rej["http"].get("url")), ("203.0.113.5", 400, None))
+        self.assertIsNone(Normalizer({"name": "x", "format": "nginx-json"}, asset)(json.dumps({"remote_addr": "203.0.113.5"})))
         d = Detector(self.cfg())
         self.assertEqual(d.classify(ng), "asset")
         self.assertEqual(d.feed(ab)[0].category, "tool-fingerprint")

@@ -329,6 +329,8 @@ class Normalizer:
             return None
         dt, src = _ts(rec.get("ts")), _addr(rec.get("src"))
         uri, method = rec.get("uri"), rec.get("method")
+        if uri is None:
+            uri = ""                       # a request the server rejected before parsing it (nginx 400) still counts
         if isinstance(uri, str) and " " in uri and not method:        # nginx $request = "GET /x HTTP/1.1"
             parts = uri.split(" ")
             method, uri = parts[0], parts[1] if len(parts) > 1 else "/"
