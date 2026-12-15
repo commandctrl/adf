@@ -1,12 +1,12 @@
 """ADF command line.
 
-  adf run          -c CONFIG [--from-start] [--resume]  follow eve.json, honeypot events and access logs; notify
+  adf run          -c CONFIG [--from-start] [--resume]  follow eve.json, honeypot events, access and cloud logs; notify
                                                       (--resume: restore checkpoint.json: state + read positions)
   adf check-config -c CONFIG                          validate; list channels and placeholder status (never values)
   adf test-notify  -c CONFIG [--channel NAME]         send a synthetic test alert through ready channels
-  adf replay       -c CONFIG FILE [--no-notify] [--access-log NAME]
-                                                      process a saved eve.json / honeypot JSONL / access log
-                                                      (event-time clock)
+  adf replay       -c CONFIG FILE [--no-notify] [--access-log NAME | --cloud-log NAME]
+                                                      process a saved eve.json / honeypot JSONL / access or cloud
+                                                      log (event-time clock)
   adf score        -c CONFIG --since UTC [--until UTC] time-to-detect + alert mix for one test run
   adf sink         --out PATH [--port 9099]           loopback webhook receiver for tests
   adf eval         [-c CONFIG] [CORPUS.jsonl ...]       precision / recall on labelled replay corpora
@@ -31,6 +31,7 @@ from .notify import build_channels
 from .policy import Decision
 from .score import score
 from .accesslog import Normalizer
+from .cloudlog import CloudNormalizer
 from .sources import STREAMS, EveFollower, GlobFollower, Merged, Unwrap, is_glob, replay
 
 
@@ -55,6 +56,8 @@ def cmd_check(cfg, args):
                       "sensor": cfg["sensor"], "eve_path": cfg["engine"]["eve_path"], "honeypot": cfg["honeypot"],
                       "access_logs": [{k: al.get(k) for k in ("name", "format", "asset", "path", "wrap", "hosts", "alerts_only")
                                        if k in al} for al in cfg.get("access_log", [])],
+                      "cloud_logs": [{k: cl.get(k) for k in ("name", "format", "account", "path", "read", "expected_sources")
+                                      if k in cl} for cl in cfg.get("cloud_log", [])],
                       "heartbeat_s": cfg["engine"]["heartbeat_s"], "resume": cfg["engine"]["resume"],
                       "llm": {k: cfg["llm"].get(k) for k in ("enabled", "model", "url", "min_severity")},
                       "policy": cfg["policy"], "channels": report}, indent=1))
@@ -110,17 +113,42 @@ def _access_follower(spec, norm, from_start, resume):
                        unwrap=Unwrap(wrap, streams) if wrap else None)
 
 
+def _cloud_spec(cfg, name):
+    spec = next((c for c in cfg.get("cloud_log", []) if c["name"] == name), None)
+    if spec is None:
+        raise ConfigError(f"no [[cloud_log]] named {name!r}")
+    return spec
+
+
+def _cloud_documents(spec) -> bool:
+    """CloudTrail's S3 delivery is one JSON document per file; everything else is one record per line."""
+    return spec.get("read", "documents" if spec.get("format", "cloudtrail") == "cloudtrail" else "lines") == "documents"
+
+
+def _cloud_follower(spec, from_start, resume):
+    norm, docs = CloudNormalizer(spec), _cloud_documents(spec)
+    if docs or is_glob(spec["path"]) or spec["path"].endswith(".gz"):
+        return GlobFollower(spec["path"], parse="text", transform=norm, from_start=from_start, resume=resume,
+                            documents=docs, rescan_s=float(spec.get("rescan_s", 5)),
+                            max_gz_bytes=int(spec.get("max_gz_mb", 1024) * 1024 * 1024),
+                            max_open=int(spec.get("max_open", 256)))
+    return EveFollower(spec["path"], parse="text", transform=norm, from_start=from_start, resume=resume)
+
+
 def cmd_replay(cfg, args):
     channels, report = ([], []) if args.no_notify else build_channels(cfg)
     clock = EventClock()
     eng = Engine(cfg, channels, advisor=None if args.no_notify else _advisor(cfg), clock=clock, sync=True)
     n = 0
-    parse, transform, wrap, streams = "json", None, None, STREAMS
+    parse, transform, wrap, streams, docs = "json", None, None, STREAMS, False
     if args.access_log:
         spec, transform = _normalizer(cfg, args.access_log)
         parse = "text"
         wrap, streams = _wrap(spec)
-    for ev in replay(args.eve, parse, transform, wrap, streams):
+    elif args.cloud_log:
+        spec = _cloud_spec(cfg, args.cloud_log)
+        parse, transform, docs = "text", CloudNormalizer(spec), _cloud_documents(spec)
+    for ev in replay(args.eve, parse, transform, wrap, streams, documents=docs):
         ts = ev.get("timestamp") or (ev["utc"].replace("Z", "+0000") if isinstance(ev.get("utc"), str) else None)
         clock.now = parse_ts(ts)
         eng.stats["events"] += 1
@@ -150,8 +178,12 @@ def cmd_run(cfg, args):
         _, norm = _normalizer(cfg, al["name"])
         followers[f"access:{al['name']}"] = _access_follower(al, norm, args.from_start or al.get("start_at") == "begin",
                                                              pos.get(f"access:{al['name']}"))
+    for cl in cfg.get("cloud_log", []):
+        followers[f"cloud:{cl['name']}"] = _cloud_follower(cl, args.from_start or cl.get("start_at") == "begin",
+                                                           pos.get(f"cloud:{cl['name']}"))
     if not followers:
-        print("nothing to read: set [engine] eve_path, [honeypot] events_path or an [[access_log]]", file=sys.stderr)
+        print("nothing to read: set [engine] eve_path, [honeypot] events_path, an [[access_log]] or a [[cloud_log]]",
+              file=sys.stderr)
         return 2
     eng.followers = followers
     merged = Merged(*followers.values())
@@ -207,7 +239,9 @@ def main(argv=None) -> int:
         if name == "replay":
             p.add_argument("eve")
             p.add_argument("--no-notify", action="store_true")
-            p.add_argument("--access-log", metavar="NAME", help="read FILE as the [[access_log]] NAME's format")
+            g = p.add_mutually_exclusive_group()
+            g.add_argument("--access-log", metavar="NAME", help="read FILE as the [[access_log]] NAME's format")
+            g.add_argument("--cloud-log", metavar="NAME", help="read FILE as the [[cloud_log]] NAME's format")
         if name == "score":
             p.add_argument("--since", required=True)
             p.add_argument("--until")

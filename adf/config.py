@@ -11,6 +11,7 @@ import re
 import tomllib
 
 from .accesslog import FORMATS
+from .cloudlog import FORMATS as CLOUD_FORMATS
 from .model import SEVERITIES
 from .sources import STREAMS, Unwrap
 
@@ -111,7 +112,37 @@ def normalize(cfg: dict) -> dict:
         if al.get("asset") not in assets:
             raise ConfigError(f"[[access_log]] {al['name']}: asset must name an [[asset]]")
         _check_access_log(al, assets)
+    seen = set()
+    for cl in cfg.get("cloud_log", []):
+        if not cl.get("name") or not cl.get("path"):
+            raise ConfigError("every [[cloud_log]] needs name and path")
+        if cl["name"] in seen:
+            raise ConfigError("[[cloud_log]] names must be unique")
+        seen.add(cl["name"])
+        _check_cloud_log(cl)
     return cfg
+
+
+def _check_cloud_log(cl: dict) -> None:
+    n = cl["name"]
+    if cl.get("format", "cloudtrail") not in CLOUD_FORMATS:
+        raise ConfigError(f"[[cloud_log]] {n}: format must be one of {', '.join(CLOUD_FORMATS)}")
+    if cl.get("read", "lines") not in ("lines", "documents"):
+        raise ConfigError(f"[[cloud_log]] {n}: read must be lines or documents")
+    for c in cl.get("expected_sources", []):
+        try:
+            ipaddress.ip_network(c, strict=False)
+        except (ValueError, TypeError):
+            raise ConfigError(f"[[cloud_log]] {n}: expected_sources: not a network: {c!r}") from None
+    for p in cl.get("ignore_principals", []):
+        try:
+            re.compile(p)
+        except (re.error, TypeError):
+            raise ConfigError(f"[[cloud_log]] {n}: ignore_principals: not a regular expression: {p!r}") from None
+    for key in ("rescan_s", "max_gz_mb", "max_open"):
+        v = cl.get(key, 1)
+        if isinstance(v, bool) or not isinstance(v, (int, float)) or v <= 0:
+            raise ConfigError(f"[[cloud_log]] {n}: {key} must be a positive number")
 
 
 def _check_access_log(al: dict, assets: set) -> None:

@@ -141,6 +141,9 @@
               <tr><td class="v warn">attack-attempt</td><td>SQLi, XSS, traversal, null byte, command injection, JNDI, template injection in requests; requests a WAF blocked, challenged or counted (ModSecurity, AWS WAF, Cloudflare, an ALB's WAF rejection, any mapped JSON log)</td><td>measured</td></tr>
               <tr><td class="v good">recon</td><td>Many requests to many distinct paths in a short window</td><td>measured</td></tr>
               <tr><td class="v good">tool-fingerprint</td><td>sqlmap, nikto, nuclei, gobuster, ffuf, nmap NSE and scripted clients; a browser user agent without browser headers</td><td>measured</td></tr>
+              <tr><td class="v bad">cloud-change</td><td>Cloud control plane (CloudTrail, Kubernetes audit, GCP audit, Azure Activity): logging turned off, new keys, policy and trust changes, shells in containers, secrets read, cluster-admin bindings, privileged workloads, added initContainers</td><td>measured</td></tr>
+              <tr><td class="v bad">cloud-credential</td><td>AWS root used, an unauthenticated Kubernetes request accepted, a principal used from outside your expected sources</td><td>measured</td></tr>
+              <tr><td class="v warn">cloud-recon</td><td>API enumeration bursts and permission probing (repeated denials, dry runs)</td><td>measured counts</td></tr>
             </tbody>
           </table>
         </div>
@@ -262,7 +265,7 @@ docker compose -f docker/compose.yml --profile sensor up -d</code></pre>
         <h2 id="limits-h">Limits</h2>
         <ul class="clean">
           <li><strong>HTTP only, for now.</strong> Port scans of the host and non-HTTP protocols are not analysed yet.</li>
-          <li><strong>No cloud control plane.</strong> CloudTrail, Azure Activity, GCP Cloud Audit and Kubernetes audit logs are not read, so an agent working the cloud API with stolen credentials is out of view. Load balancer, WAF and container logs are read from local files (ADF pulls nothing from cloud APIs). AWS and Cloudflare formats are tested on documented and example entries, not live cloud delivery.</li>
+          <li><strong>Cloud logs: files and samples only.</strong> CloudTrail, Kubernetes audit, GCP Cloud Audit and Azure Activity logs are read from exported files; ADF pulls nothing from cloud APIs. The cloud detectors were tested on the providers' documented examples and public attack-simulation datasets, not on a live account, so their thresholds are not tuned on real traffic. Azure's Activity log has no reads, so enumeration is invisible there. Load balancer, WAF and Cloudflare formats are likewise tested on documented and example entries, not live delivery.</li>
           <li><strong>Logs and packets see different halves.</strong> On logs alone ADF sees the access log plus what the WAF flags: a JNDI header the WAF let through was caught only by Suricata. Behind a blocking WAF, Suricata never sees what the WAF stopped.</li>
           <li><strong>Campaign detection is a heuristic.</strong> A human pentester with several tools can trigger it; that is why it is labelled inferred.</li>
           <li><strong>Attempts are context.</strong> Request-side rules say something was tried. Page on exploit-success, deception and campaign.</li>

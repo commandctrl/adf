@@ -211,11 +211,16 @@ class GlobFollower:
 
     First scan: existing files are read from their end (gz files skipped) unless `from_start`; with `resume` (this
     follower's own `pos` from a checkpoint) known files continue at their offsets, finished gz files are skipped, and
-    files that appeared while ADF was down are read whole. Yields records, or None when idle (like EveFollower)."""
+    files that appeared while ADF was down are read whole. Yields records, or None when idle (like EveFollower).
+
+    documents=True: every file, plain or gz, is one complete document delivered once (AWS CloudTrail writes one
+    JSON object per file): it is read whole when it has settled, at most max_gz_bytes, and handed to `transform`
+    in one piece."""
 
     def __init__(self, pattern: str, from_start: bool = False, poll: float = 0.5, parse: str = "text", resume=None,
                  transform=None, wrap=None, streams=STREAMS, rescan_s: float = 5.0, max_gz_bytes: int = 1 << 30,
-                 max_open: int = 256, settle_s: float = 2.0, burst: int = 500):
+                 max_open: int = 256, settle_s: float = 2.0, burst: int = 500, documents: bool = False):
+        self.documents = documents
         self.pattern, self.from_start, self.poll, self.parse, self.transform = pattern, from_start, poll, parse, transform
         self.wrap, self.streams = wrap, tuple(streams)
         self.rescan_s, self.max_gz_bytes, self.max_open = rescan_s, max_gz_bytes, max_open
@@ -304,7 +309,7 @@ class GlobFollower:
                 continue
             if not stat.S_ISREG(st.st_mode):
                 continue
-            gz = p.endswith(".gz")
+            gz = p.endswith(".gz") or self.documents        # read-once files: compressed, or whole documents
             ident = self._identity(st, gz, p)
             present.add(ident)
             if gz:
@@ -402,7 +407,31 @@ class GlobFollower:
             n += 1
             yield from self._emit(line, ent["unwrap"])
 
+    def _read_doc(self, ident: str, path: str):
+        """One whole document (plain or gz), at most max_gz_bytes; a larger one is counted and skipped."""
+        done = False
+        try:
+            opener = gzip.open if path.endswith(".gz") else open
+            with opener(path, "rb") as f:
+                data = f.read(self.max_gz_bytes + 1)
+            done = True
+            if len(data) > self.max_gz_bytes:
+                self.stats["gz_truncated"] += 1
+            else:
+                yield from self._emit(data, None)
+        except (OSError, EOFError, zlib.error):
+            self.stats["gz_errors"] += 1
+            done = True
+        finally:
+            self._queued.discard(ident)
+            if done:
+                self.gz_done[ident] = path
+                self.stats["gz_read"] += 1
+
     def _read_gz(self, ident: str, path: str):
+        if self.documents:
+            yield from self._read_doc(ident, path)
+            return
         done, total, unwrap = False, 0, self._unwrapper()
         try:
             with gzip.open(path, "rb") as g:
@@ -468,12 +497,13 @@ class GlobFollower:
                 ent["f"].close()
 
 
-def replay(path: str, parse: str = "json", transform=None, wrap=None, streams=STREAMS):
-    """Every record of one saved file (`*.gz` is decompressed), for `adf replay` and evaluation."""
+def replay(path: str, parse: str = "json", transform=None, wrap=None, streams=STREAMS, documents: bool = False):
+    """Every record of one saved file (`*.gz` is decompressed), for `adf replay` and evaluation. documents=True: the
+    whole file is one document (see GlobFollower)."""
     unwrap = Unwrap(wrap, streams) if wrap else None
     opener = gzip.open if path.endswith(".gz") else open
     with opener(path, "rb") as f:
-        for line in f:
+        for line in ([f.read()] if documents else f):
             try:
                 rec = decode(line, parse, unwrap, transform)
             except ValueError:

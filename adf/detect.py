@@ -28,6 +28,8 @@ import urllib.parse
 from collections import Counter, OrderedDict, deque
 from dataclasses import dataclass
 
+from .cloud import CloudDetector
+from .cloudlog import CLOUD_SCHEMA
 from .model import CATEGORIES, SEVERITIES, Finding, clip, iso, parse_ts
 from .redact import redact_fields
 from .schema import validate_hp_event
@@ -258,11 +260,14 @@ class Detector:
         self.canary_issued: dict = {}        # (decoy sensor, canary slot) -> first visitor that received it
         self.hp_rejected = 0                 # honeypot events that failed schema validation
         self.via_of: dict = {}               # client ip -> trusted proxy it was last seen through
+        self.cloud = CloudDetector(cfg, self.labels)   # cloud control-plane events (adf.cloud/v1)
 
     # ---- routing -------------------------------------------------------------------------------------------
     def classify(self, ev: dict) -> str:
         if ev.get("schema") == HP_SCHEMA:
             return "honeypot"
+        if ev.get("schema") == CLOUD_SCHEMA:
+            return "cloud"                   # built by ADF's own cloud-log normaliser
         if ev.get("event_type") == "stats":
             return "stats"                   # sensor heartbeat
         iface = ev.get("in_iface")
@@ -753,6 +758,10 @@ class Detector:
                 del store[k]
         for k in [k for k, dq in self.decoy_attacks.items() if not dq or now_t - dq[-1][0] > 2 * self.c_window]:
             del self.decoy_attacks[k]
+        self.cloud.prune(now_t)
+
+    def feed_cloud(self, ev: dict) -> list:
+        return self.cloud.feed(ev)
 
     # ---- checkpoint / restore (engine `run --resume`) --------------------------------------------------------
     def export_state(self) -> dict:
@@ -763,7 +772,8 @@ class Detector:
                 "canary_issued": [[k[0], k[1], v] for k, v in list(self.canary_issued.items())[:100000]],
                 "auth_src": [[k[0], k[1], list(dq)[-500:]] for k, dq in self.auth_src.items()],
                 "auth_user": [[k[0], k[1], list(dq)[-500:]] for k, dq in self.auth_user.items()],
-                "decoy_attacks": [[ip, list(dq)[-200:]] for ip, dq in list(self.decoy_attacks.items())[:50000]]}
+                "decoy_attacks": [[ip, list(dq)[-200:]] for ip, dq in list(self.decoy_attacks.items())[:50000]],
+                "cloud": self.cloud.export_state()}
 
     def import_state(self, st: dict) -> None:
         for d in st.get("tracks", []):
@@ -779,3 +789,4 @@ class Detector:
             self.auth_user[(a, b)] = deque((float(r[0]), r[1]) for r in rows)
         for ip, rows in st.get("decoy_attacks", []):
             self.decoy_attacks[str(ip)] = deque(((float(r[0]), str(r[1])) for r in rows), maxlen=500)
+        self.cloud.import_state(st.get("cloud") or {})

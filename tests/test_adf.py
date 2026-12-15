@@ -1248,5 +1248,229 @@ class CloudInputTests(unittest.TestCase):
         self.assertEqual((cp["glob"], len(cp["gz_done"])), (str(p / "*.gz"), 1))
 
 
+def ct(name, src="iam", sec=0, ip="203.0.113.20", err=None, ro=None, user="arn:aws:iam::111122223333:user/ci",
+       utype="IAMUser", params=None, **extra):
+    """CloudTrail record in the documented shape (values synthetic)."""
+    r = {"eventVersion": "1.08", "eventTime": (T0 + timedelta(seconds=sec)).strftime("%Y-%m-%dT%H:%M:%SZ"),
+         "eventSource": f"{src}.amazonaws.com", "eventName": name, "awsRegion": "us-east-1", "sourceIPAddress": ip,
+         "userAgent": "aws-cli/2.13.0", "userIdentity": {"type": utype, "arn": user, "accountId": "111122223333",
+                                                         "accessKeyId": "AKIAEXAMPLE"},
+         "requestParameters": params or {}, "recipientAccountId": "111122223333", **extra}
+    if err:
+        r["errorCode"] = err
+    if ro is not None:
+        r["readOnly"] = ro
+    return r
+
+
+def k8s(verb, resource, sec=0, user="alice", sub=None, code=200, stage="ResponseComplete", obj=None, ip="203.0.113.30"):
+    """Kubernetes audit Event in the documented shape (values synthetic)."""
+    e = {"kind": "Event", "apiVersion": "audit.k8s.io/v1", "level": "RequestResponse", "auditID": f"a{sec}", "stage": stage,
+         "requestURI": f"/api/v1/namespaces/default/{resource}", "verb": verb, "user": {"username": user, "groups": []},
+         "sourceIPs": [ip], "userAgent": "kubectl/v1.34.0", "objectRef": {"resource": resource, "namespace": "default",
+                                                                            "name": "x", "apiVersion": "v1"},
+         "responseStatus": {"code": code},
+         "requestReceivedTimestamp": (T0 + timedelta(seconds=sec)).strftime("%Y-%m-%dT%H:%M:%S.%fZ"),
+         "stageTimestamp": (T0 + timedelta(seconds=sec)).strftime("%Y-%m-%dT%H:%M:%S.%fZ")}
+    if sub:
+        e["objectRef"]["subresource"] = sub
+    if obj is not None:
+        e["requestObject"] = obj
+    return e
+
+
+class CloudTests(unittest.TestCase):
+    """Cloud control-plane logs: normalisers (documented shapes) and the cloud detector."""
+    CFG = ('[[cloud_log]]\nname = "aws"\npath = "/x/*.json.gz"\nformat = "cloudtrail"\naccount = "prod-aws"\n'
+           '[[cloud_log]]\nname = "k8s"\npath = "/x/audit.log"\nformat = "k8s-audit"\naccount = "eks-prod"\n'
+           '[[cloud_log]]\nname = "gcp"\npath = "/x/gcp.json"\nformat = "gcp-audit"\naccount = "gcp-prod"\n'
+           '[[cloud_log]]\nname = "az"\npath = "/x/az.json"\nformat = "azure-activity"\naccount = "az-prod"\n')
+
+    def setUp(self):
+        from adf.cloudlog import CloudNormalizer
+        self.cfg = loads(TEST_CFG + self.CFG)
+        self.norm = {c["name"]: CloudNormalizer(c) for c in self.cfg["cloud_log"]}
+        self.d = Detector(self.cfg)
+
+    def feed(self, log, *recs) -> list:
+        out = []
+        for r in recs:
+            evs = self.norm[log](json.dumps(r))
+            for ev in (evs if isinstance(evs, list) else [evs] if evs else []):
+                self.assertEqual(self.d.classify(ev), "cloud")
+                out += self.d.feed_cloud(ev)
+        return out
+
+    @staticmethod
+    def cats(findings):
+        return sorted((f.category, f.severity, f.detections[0]["rule"].split(":")[-1]) for f in findings)
+
+    def test_cloudtrail_records_document_and_service_calls(self):
+        evs = self.norm["aws"](json.dumps({"Records": [ct("ListUsers", ro=True), ct("ListRoles", ro=True)]}))
+        self.assertEqual([(e["action"], e["read_only"], e["account"], e["account_id"]) for e in evs],
+                         [("iam:ListUsers", True, "prod-aws", "111122223333"), ("iam:ListRoles", True, "prod-aws", "111122223333")])
+        svc = self.norm["aws"](json.dumps(ct("CreateAccessKey", ip="AWS Internal")))
+        self.assertTrue(svc["service"])
+        self.assertEqual(self.d.feed_cloud(svc), [])            # calls AWS makes itself never count
+        self.assertIsNone(self.norm["aws"]("not json"))
+
+    def test_cloudtrail_documents_through_glob_and_replay(self):
+        d = Path(self.enterContext(tempfile.TemporaryDirectory()))
+        with gzip.open(d / "111122223333_CloudTrail_us-east-1_20261207T0700Z_x.json.gz", "wt") as g:
+            json.dump({"Records": [ct("ListUsers", ro=True, sec=i) for i in range(3)]}, g, indent=2)   # pretty JSON
+        recs = list(replay(str(next(d.iterdir())), "text", self.norm["aws"], documents=True))
+        self.assertEqual(len(recs), 3)
+        f = GlobFollower(str(d / "*.json.gz"), parse="text", transform=self.norm["aws"], from_start=True, documents=True,
+                         poll=0.01, rescan_s=0, settle_s=0)
+        it = iter(f)
+        self.addCleanup(it.close)
+        self.assertEqual(len(drain(it)), 3)
+        self.assertEqual((f.stats["gz_read"], f.bad_lines), (1, 0))
+
+    def test_api_enumeration_burst(self):
+        reads = [ct(f"List{i:02d}", ro=True, sec=i) for i in range(25)]
+        self.assertEqual(self.cats(self.feed("aws", *reads[:24])), [])                  # 24 distinct reads: below
+        self.assertEqual(self.cats(self.feed("aws", reads[24])), [("cloud-recon", "medium", "api-enumeration")])
+
+    def test_permission_probing_and_dry_runs(self):
+        denied = [ct(n, src="ec2", sec=i, err="Client.UnauthorizedOperation") for i, n in
+                  enumerate(["RunInstances", "CreateVolume", "CreateSnapshot", "RunInstances"])]
+        self.assertEqual(self.feed("aws", *denied), [])                                # 4 denials: below
+        got = self.feed("aws", ct("DescribeKeyPairs", src="ec2", sec=5, err="AccessDenied"))
+        self.assertEqual(self.cats(got), [("cloud-recon", "high", "permission-probe")])
+        self.assertEqual(got[0].features["denied"], 5)
+        dry = [ct("RunInstances", src="ec2", sec=i, err="Client.DryRunOperation", ip="203.0.113.21") for i in range(3)]
+        self.assertEqual(self.cats(self.feed("aws", *dry)), [("cloud-recon", "high", "permission-probe")])
+
+    def test_sensitive_changes_and_failed_attempts(self):
+        self.assertEqual(self.cats(self.feed("aws", ct("CreateAccessKey", params={"userName": "backdoor"}))),
+                         [("cloud-change", "high", "aws-access-key")])
+        self.assertEqual(self.cats(self.feed("aws", ct("CreateLoginProfile", sec=1, err="AccessDenied"))),
+                         [("cloud-change", "medium", "aws-login-profile-attempt")])           # one level lower
+        self.assertEqual(self.cats(self.feed("aws", ct("DeleteDetector", src="guardduty", sec=1, err="BadRequestException"))),
+                         [("cloud-change", "high", "aws-guardduty-deleted-attempt")])
+        self.assertEqual(self.feed("aws", ct("CreateUser", sec=1, err="AccessDenied")), [])  # medium rules: no attempt alert
+        admin = ct("AttachUserPolicy", sec=2, params={"userName": "ci", "policyArn": "arn:aws:iam::aws:policy/AdministratorAccess"})
+        self.assertEqual(self.cats(self.feed("aws", admin)), [("cloud-change", "critical", "aws-policy-attached")])
+        self.assertEqual(self.cats(self.feed("aws", ct("StopLogging", src="cloudtrail", sec=3))),
+                         [("cloud-change", "critical", "aws-trail-stopped")])
+
+    def test_role_trust_policies(self):
+        def role(principal, sec):
+            doc = {"Version": "2012-10-17", "Statement": [{"Effect": "Allow", "Action": "sts:AssumeRole", "Principal": {"AWS": principal}}]}
+            return ct("CreateRole", sec=sec, params={"roleName": f"r{sec}", "assumeRolePolicyDocument": json.dumps(doc)})
+        self.assertEqual(self.cats(self.feed("aws", role("*", 0))), [("cloud-change", "critical", "aws-trust-anyone")])
+        self.assertEqual(self.cats(self.feed("aws", role("arn:aws:iam::444455556666:root", 1))),
+                         [("cloud-change", "high", "aws-trust-external")])
+        self.assertEqual(self.cats(self.feed("aws", role("arn:aws:iam::111122223333:root", 2))),
+                         [("cloud-change", "medium", "aws-role-created")])                  # own account: plain role
+
+    def test_identity_check_then_iam_enumeration(self):
+        calls = [ct("GetCallerIdentity", src="sts", ro=True, sec=0)] + \
+                [ct(n, ro=True, sec=600 * (i + 1)) for i, n in enumerate(["ListUsers", "ListRoles"])]
+        self.assertEqual(self.feed("aws", *calls), [])                                       # 2 IAM reads: below
+        self.assertEqual(self.cats(self.feed("aws", ct("ListAccessKeys", ro=True, sec=1900))),
+                         [("cloud-recon", "medium", "identity-discovery")])
+        self.assertEqual(self.feed("aws", ct("GetCallerIdentity", src="sts", ro=True, sec=9000, ip="203.0.113.22"),
+                                   *[ct(n, ro=True, sec=9000 + 3700 * (i + 1), ip="203.0.113.22")
+                                     for i, n in enumerate(["ListUsers", "ListRoles", "ListGroups"])]), [])  # over an hour
+
+    def test_credentials_root_and_unexpected_sources(self):
+        root = ct("ListBuckets", src="s3", ro=True, utype="Root", user="arn:aws:iam::111122223333:root")
+        self.assertEqual(self.cats(self.feed("aws", root, root)), [("cloud-credential", "high", "aws-root")])   # once
+        cfg = loads(TEST_CFG + self.CFG.replace('account = "prod-aws"\n', 'account = "prod-aws"\nexpected_sources = ["198.51.100.0/24"]\n'))
+        d = Detector(cfg)
+        from adf.cloudlog import CloudNormalizer
+        n = CloudNormalizer(cfg["cloud_log"][0])
+        self.assertEqual(d.feed_cloud(n(json.dumps(ct("GetCallerIdentity", src="sts", ip="198.51.100.7")))), [])
+        got = d.feed_cloud(n(json.dumps(ct("GetCallerIdentity", src="sts", ip="203.0.113.99"))))
+        self.assertEqual(self.cats(got), [("cloud-credential", "high", "unexpected-source")])
+
+    def test_kubernetes_audit(self):
+        self.assertEqual(self.norm["k8s"](json.dumps(k8s("create", "pods", stage="RequestReceived"))), [])  # counted once
+        self.assertEqual(self.cats(self.feed("k8s", k8s("create", "pods", sub="exec", sec=1))),
+                         [("cloud-change", "high", "k8s-exec")])
+        self.assertEqual(self.feed("k8s", k8s("get", "secrets", sec=2, user="system:kube-controller-manager"),
+                                   k8s("get", "secrets", sec=3, user="system:serviceaccount:kube-system:replicaset-controller")), [])
+        self.assertEqual(self.cats(self.feed("k8s", k8s("get", "secrets", sec=4, user="system:serviceaccount:shop:web"))),
+                         [("cloud-change", "medium", "k8s-secret-read")])        # a workload token is not exempt
+        self.assertEqual(self.cats(self.feed("k8s", k8s("get", "namespaces", sec=5, user="system:anonymous"))),
+                         [("cloud-credential", "high", "k8s-anonymous")])
+        self.assertEqual(self.feed("k8s", k8s("get", "pods", sec=6, user="system:anonymous", code=403, ip="203.0.113.31")), [])
+        priv = {"spec": {"containers": [{"name": "c", "securityContext": {"privileged": True}}],
+                         "volumes": [{"name": "h", "hostPath": {"path": "/"}}]}}
+        self.assertEqual(self.cats(self.feed("k8s", k8s("create", "pods", sec=7, obj=priv))),
+                         [("cloud-change", "high", "k8s-privileged")])
+        init = {"spec": {"template": {"spec": {"initContainers": [{"name": "i"}], "containers": [{"name": "c"}]}}}}
+        self.assertEqual(self.cats(self.feed("k8s", k8s("patch", "deployments", sec=8, obj=init))),
+                         [("cloud-change", "high", "k8s-init-container")])
+        crb = {"roleRef": {"kind": "ClusterRole", "name": "cluster-admin"}, "subjects": [{"kind": "User", "name": "x"}]}
+        self.assertEqual(self.cats(self.feed("k8s", k8s("create", "clusterrolebindings", sec=9, obj=crb))),
+                         [("cloud-change", "critical", "k8s-rbac")])
+
+    def test_gcp_audit(self):
+        def g(method, sec=0, code=0, log="activity", roles=()):
+            p = {"@type": "type.googleapis.com/google.cloud.audit.AuditLog", "status": {"code": code} if code else {},
+                 "authenticationInfo": {"principalEmail": "dev@example.com"}, "serviceName": "cloudresourcemanager.googleapis.com",
+                 "methodName": method, "requestMetadata": {"callerIp": "203.0.113.40", "callerSuppliedUserAgent": "gcloud"},
+                 "serviceData": {"policyDelta": {"bindingDeltas": [{"action": "ADD", "role": r, "member": "user:x@example.com"} for r in roles]}}}
+            return {"protoPayload": p, "resource": {"type": "project", "labels": {"project_id": "p1"}},
+                    "timestamp": (T0 + timedelta(seconds=sec)).strftime("%Y-%m-%dT%H:%M:%SZ"),
+                    "logName": f"projects/p1/logs/cloudaudit.googleapis.com%2F{log}"}
+        self.assertEqual(self.cats(self.feed("gcp", g("SetIamPolicy", roles=["roles/owner"]))),
+                         [("cloud-change", "critical", "gcp-iam-policy")])
+        self.assertEqual(self.feed("gcp", g("SetIamPolicy", sec=1, log="system_event")), [])    # Google's own action
+        ev = self.norm["gcp"](json.dumps(g("google.iam.admin.v1.CreateServiceAccountKey", sec=2, code=7)))
+        self.assertEqual((ev["action"], ev["outcome"]), ("cloudresourcemanager:CreateServiceAccountKey", "denied"))
+
+    def test_azure_activity(self):
+        def az(op, sec=0, result="Success", sig="Succeeded"):
+            return {"time": (T0 + timedelta(seconds=sec)).strftime("%Y-%m-%dT%H:%M:%S.%fZ"),
+                    "resourceId": "/subscriptions/s1/resourceGroups/rg/providers/x", "operationName": op,
+                    "category": "Write", "resultType": result, "resultSignature": sig, "callerIpAddress": "203.0.113.50",
+                    "identity": {"authorization": {"evidence": {"principalType": "User"}},
+                                 "claims": {"http://schemas.xmlsoap.org/ws/2005/05/identity/claims/upn": "ops@example.com"}}}
+        self.assertEqual(self.norm["az"](json.dumps(az("Microsoft.Authorization/roleAssignments/write", result="Start"))), [])
+        self.assertEqual(self.cats(self.feed("az", {"records": [az("Microsoft.Authorization/roleAssignments/write", 1)]})),
+                         [("cloud-change", "high", "az-role-assignment")])
+        sweep = [az("Microsoft.Resources/deployments/validate/action", sec=2 + i) for i in range(3)]
+        self.assertEqual(self.cats(self.feed("az", *sweep)), [("cloud-recon", "high", "permission-probe")])
+        rest = {"eventTimestamp": (T0 + timedelta(seconds=9)).strftime("%Y-%m-%dT%H:%M:%S.%fZ"),   # az CLI / REST schema
+                "operationName": {"value": "Microsoft.Automation/automationAccounts/webhooks/action", "localizedValue": "x"},
+                "status": {"value": "Succeeded"}, "subStatus": {"value": ""}, "caller": "ops@example.com",
+                "httpRequest": {"clientIpAddress": "203.0.113.51", "method": "POST"},
+                "resourceId": "/subscriptions/s2/resourceGroups/rg/providers/Microsoft.Automation/automationAccounts/a",
+                "claims": {}, "authorization": {"action": "Microsoft.Automation/automationAccounts/webhooks/action"}}
+        ev = self.norm["az"](json.dumps(rest))
+        self.assertEqual((ev["principal"], ev["src_ip"], ev["account_id"], ev["outcome"]), ("ops@example.com", "203.0.113.51", "s2", "ok"))
+        self.assertEqual(self.cats(self.d.feed_cloud(ev)), [("cloud-change", "high", "az-runbook-webhook")])
+        self.assertEqual(self.norm["az"](json.dumps({**rest, "status": {"value": "Started"}})), [])
+
+    def test_cloud_campaign_bursts(self):
+        recs = []
+        for burst in range(5):                                   # 5 bursts 20 s apart, each with denied probes
+            for j in range(4):
+                recs.append(ct(f"Describe{burst}{j}", src="ec2", sec=burst * 20 + j, err="AccessDenied" if j == 0 else None,
+                               ip="203.0.113.60"))
+        got = self.feed("aws", *recs)
+        camp = [f for f in got if f.category == "aof-campaign"]
+        self.assertEqual((len(camp), camp[0].basis, camp[0].features["episodes"]), (1, "inferred", 5))
+
+    def test_cloud_state_survives_checkpoint(self):
+        self.feed("aws", *[ct(n, src="ec2", sec=i, err="AccessDenied") for i, n in enumerate(["A", "B", "C", "D"])])
+        d2 = Detector(self.cfg)
+        d2.import_state(json.loads(json.dumps(self.d.export_state())))
+        ev = self.norm["aws"](json.dumps(ct("E", src="ec2", sec=5, err="AccessDenied")))
+        self.assertEqual(self.cats(d2.feed_cloud(ev)), [("cloud-recon", "high", "permission-probe")])
+
+    def test_cloud_log_config_validated(self):
+        base = TEST_CFG + '[[cloud_log]]\nname = "c"\npath = "/x"\n'
+        self.assertEqual(loads(base)["cloud_log"][0]["name"], "c")
+        for bad in ('format = "datadog"', 'read = "pages"', 'expected_sources = ["not-a-net"]',
+                    'ignore_principals = ["("]', 'max_gz_mb = 0'):
+            with self.subTest(bad=bad), self.assertRaises(ConfigError):
+                loads(base + bad + "\n")
+
+
 if __name__ == "__main__":
     unittest.main()

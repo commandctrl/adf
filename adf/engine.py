@@ -170,10 +170,12 @@ class Engine:
     # ---- loop ----------------------------------------------------------------------------------------------------
     def process(self, ev: dict) -> list:
         kind = self.detector.classify(ev)
-        if kind != "honeypot" and not str(ev.get("in_iface", "")).startswith("accesslog:"):
+        if kind not in ("honeypot", "cloud") and not str(ev.get("in_iface", "")).startswith("accesslog:"):
             self._sensor_alive()
         if kind == "stats":
             return []
+        if kind == "cloud":
+            return [a for a in (self.consider(f) for f in self.detector.feed_cloud(ev)) if a]
         if kind == "groundtruth":
             self.gt.write(self.detector.groundtruth_record(ev))
             return []

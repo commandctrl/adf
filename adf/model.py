@@ -14,7 +14,7 @@ from datetime import datetime, timezone
 SEVERITIES = ("info", "low", "medium", "high", "critical")
 CATEGORIES = ("exploit-success", "canary", "vuln-confirmed", "ioc-match", "deception", "aof-campaign", "auth-abuse",
               "sensor-health", "attack-attempt", "recon", "auth-context",
-              "tool-fingerprint", "test")
+              "tool-fingerprint", "cloud-recon", "cloud-change", "cloud-credential", "test")
 
 
 def sev_rank(s: str) -> int:

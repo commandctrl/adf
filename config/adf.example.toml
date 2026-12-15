@@ -85,6 +85,30 @@ label = "authorised-scanner-range"
 # asset = "web-app"
 # alerts_only = true
 
+# Cloud control-plane logs (optional, repeatable): who called which management API, from where, and whether it worked.
+# Findings: cloud-recon (API enumeration, permission probing), cloud-change (logging off, new keys, policy / trust
+# changes, shells in containers, secrets read, cluster-admin bindings, privileged workloads, added initContainers),
+# cloud-credential (root used, anonymous Kubernetes access accepted, a principal used from outside expected_sources),
+# and aof-campaign for bursty multi-step API activity. Read from local files only: export or sync them first.
+#   format     cloudtrail | k8s-audit | gcp-audit | azure-activity
+#   read       documents (one JSON document per file: CloudTrail's S3 delivery, the default for cloudtrail) | lines
+#   account    label used as the alert's asset (default: the entry's name)
+#   expected_sources   CIDRs your own automation and people call from; a principal used from elsewhere alerts once
+#   ignore_principals  regular expressions for principals never to alert on (scanners you run, CI roles)
+# The Azure Activity log has no read operations, so API enumeration cannot be seen there.
+# [[cloud_log]]
+# name = "aws-prod"
+# path = "/var/lib/adf/cloudtrail/**/*.json.gz"     # e.g. aws s3 sync s3://<trail-bucket>/AWSLogs/ ...
+# format = "cloudtrail"
+# account = "aws-prod"
+# expected_sources = ["198.51.100.0/24"]
+#
+# [[cloud_log]]
+# name = "eks-prod"
+# path = "/var/log/kubernetes/audit/audit.log*"     # kube-apiserver --audit-log-path
+# format = "k8s-audit"
+# account = "eks-prod"
+
 # adf-honeypot input (optional). Every decoy contact becomes a "deception" finding; a source that touched the decoy is
 # flagged on its findings against real assets (source.honeypot_contact_utc). ADF's user needs read access (group adfhp).
 [honeypot]

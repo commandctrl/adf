@@ -46,6 +46,9 @@ severity, add actions or send anything itself.
 | `attack-attempt` | Request-side rules: SQLi, XSS, traversal, null byte, command injection, JNDI, template injection. WAF verdicts from logs: a request a WAF blocked, challenged or counted (AWS WAF, Cloudflare, an ALB's WAF rejection, or any JSON log with a mapped rule field) | measured |
 | `recon` | Many requests to many distinct paths in a short window | measured counts |
 | `tool-fingerprint` | Offensive or scripted-client user agents (sqlmap, nikto, nuclei, gobuster, ffuf, nmap NSE, ...), and a browser user agent sent without any browser headers (spoofed UA) | measured |
+| `cloud-recon` | Cloud control-plane logs: one principal enumerating the API from one source (many different read calls in a short window), or probing its permissions (repeated denials across several actions, EC2 dry runs, Azure deployment validation) | measured counts |
+| `cloud-change` | A successful high-risk management call: logging or detection turned off, new access keys or passwords, policy and trust changes, shells in containers, secrets read, cluster-admin bindings, privileged workloads, initContainers added to a running workload | measured |
+| `cloud-credential` | The AWS root identity used; an unauthenticated Kubernetes request accepted; a principal used from outside the sources you list as expected | measured |
 
 Beyond the user agent, which any tool can fake: TLS fingerprints (JA4/JA3 from Suricata) count toward tool diversity,
 request header-name order is fingerprinted (values are never kept), and recon findings carry path entropy and request
@@ -78,6 +81,24 @@ signature rules do not). Formats were written against each vendor's documented f
 - ADF reads local files only. Sync cloud logs first (for example `aws s3 sync`) and point a glob at the copy.
 - **Read access:** on Debian and Ubuntu, nginx and ModSecurity logs belong to group `adm` (give ADF's service
   `SupplementaryGroups=adm`); Docker's json-file logs under `/var/lib/docker/containers` are root-only.
+
+## Cloud control-plane logs
+
+An AI agent that gets cloud credentials works the provider's API, not your web application: it checks which
+identity it holds, maps what that identity may do (often by trying and failing), then creates keys, changes roles or
+turns logging off. Each `[[cloud_log]]` follows a provider's audit log, exported to local files.
+
+| Format | Reads | Notes |
+|---|---|---|
+| `cloudtrail` | AWS CloudTrail S3 delivery (`*.json.gz`, one `{"Records": [...]}` document per file) or one event per line | reads and writes; `readOnly`, `errorCode` and `userIdentity` drive the rules |
+| `k8s-audit` | Kubernetes API server audit log (log backend, JSON lines) | one event per request (ResponseComplete); request bodies only at level `Request` or above |
+| `gcp-audit` | Cloud Audit Logs exported by a sink (JSON lines of `LogEntry`) | `logName` separates activity (writes), data access (reads) and Google's own system events |
+| `azure-activity` | Activity log sent to storage or an event hub (`{"records": [...]}` or one record per line) | writes and actions only: no read operations, so no enumeration signal |
+
+Calls the provider makes itself (AWS service principals and internal callers, Kubernetes control-plane components and
+kube-system controllers, GCP system events) never count. Workload service accounts do: a stolen pod token is how an
+intruder moves on. Set `expected_sources` to the networks your people and automation call from, and any principal
+used from elsewhere alerts once; `ignore_principals` silences scanners and CI roles you run.
 
 ## Operations
 
@@ -174,7 +195,8 @@ python3 tools/rule_tests.py --image adf-sensor:local            # rule regressio
 ## Testing
 
 - **Unit and offline integration tests** (`tests/`), including prompt-injection containment, redaction, auth abuse,
-  checkpoint/restore, every access-log and WAF format, glob/gz following, file rotation and container log framing.
+  checkpoint/restore, every access-log, WAF and cloud-log format, glob/gz following, file rotation, container log
+  framing and the cloud detectors (each threshold with a just-below control).
 - **Rule regression** (`tools/rule_tests.py`): one synthetic pcap per case, replayed through the shipped Suricata 8
   image. Every success rule has a positive case, and the false-positive patterns found against real AOFs have
   negative cases. 14 of 14 pass.
@@ -276,12 +298,32 @@ package has no Log4Shell rule) and only Suricata caught it. Logs and a packet se
 These tests found five bugs, all fixed: compressed or copied rotations read again, ModSecurity's timestamp not
 parsed, nginx's own 400 responses dropped, ALB's `-` user agent taken as a client, and WAF warnings counted as attacks.
 
+**Cloud control-plane logs, sample logs only** (2026-12-15). No cloud account was used. Inputs: each provider's
+documented example events, and 19 public attack-simulation files from Splunk's `attack_data` project, recorded in
+Splunk's Attack Range while known techniques ran. Two of the files were not audit logs (a Splunk search result and a
+Kubernetes core Event) and were left out.
+
+| Samples | Records | Unusable | Alerted on the labelled technique |
+|---|---|---|---|
+| AWS CloudTrail (9 files: access keys, login profiles, deleting GuardDuty / WAF, access-denied discovery, IAM discovery, excessive List calls, external role trust, a security scanner, AssumeRole brute force) | 6,551 | 0 | 8 of 9 |
+| Kubernetes audit (5: secret read, CronJob, DaemonSet, privileged pod, unauthorized access) | 5 | 0 | 4 of 5 |
+| Azure Activity (3: Automation account, runbook, runbook webhook; one event-hub record, two in the REST schema) | 18 | 0 | 3 of 3 |
+
+Missed: four denied `AssumeRole` calls by one principal (below the probing rule's five denials across three actions,
+which keeps a retrying job quiet) and a single denied Kubernetes request. How far to trust the 15 of 17: the rules as
+first written caught 10. Five changes made after looking at the misses (alerts on failed attempts at high-risk
+changes, WAF and log-stream deletion, an identity check followed by IAM enumeration, Azure's REST schema, role trust
+policies that admit another account or anyone) brought it to 15, so these samples are not independent evidence for
+those changes. The samples contain attacks only: the false-positive rate on real traffic is not measured. GCP was
+tested on Google's documented example only.
+
 ## Known limits (phase 1)
 
 - Only HTTP is analysed (from Suricata or access logs); port scans and non-HTTP protocols are not covered yet.
-- Cloud control-plane logs are not read: CloudTrail, Azure Activity, GCP Cloud Audit and Kubernetes audit logs. An
-  agent that steals cloud credentials and works the cloud API is outside what ADF sees, and ADF pulls nothing from
-  cloud APIs (S3, CloudWatch, Logpush): it reads local files.
+- Cloud control-plane detection reads exported files only: ADF pulls nothing from cloud APIs (S3, CloudWatch, Event
+  Hubs, Pub/Sub). It was tested on sample logs (the providers' documented examples and public attack-simulation
+  datasets), not on a live cloud account, so its thresholds are not tuned on real traffic. The Azure Activity log has no
+  read operations, so enumeration cannot be seen there.
 - On logs alone, ADF sees what the access log records (method, path, status, user agent, host) plus what the WAF
   flags. A payload elsewhere in the request that the WAF lets through is invisible to it (measured: a JNDI header).
   Behind a blocking WAF the reverse holds: a packet sensor never sees what the WAF stopped.
