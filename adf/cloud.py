@@ -149,6 +149,11 @@ class CloudDetector:
                 "expected": [ipaddress.ip_network(c, strict=False) for c in cl.get("expected_sources", [])],
                 "ignore": [re.compile(p) for p in cl.get("ignore_principals", [])]}
         self.tracks: dict = {}
+        # decoy cloud keys: access key id -> visitors the decoy handed it to (learned from adf-honeypot events, or
+        # listed in [honeypot] canary_aws_key_ids); any API call signed with one is a canary hit
+        self.canaries: OrderedDict = OrderedDict()
+        for k in cfg.get("honeypot", {}).get("canary_aws_key_ids", []) or []:
+            self.canaries[str(k)] = {"issued": [], "static": True}
         self.campaigns: dict = {}            # (account, source) -> {"ev": deque[(t, attack, ua)], "sev": emitted}
         self.once: OrderedDict = OrderedDict()   # alert-once keys (credential findings)
 
@@ -179,13 +184,51 @@ class CloudDetector:
                                   "resource": ev["resource"], "ua": clip(ev["ua"], 120), "log": ev.get("log", "")}],
                        recommended=recommended, features={"provider": ev["provider"], **(features or {})})
 
+    # ---- decoy keys ------------------------------------------------------------------------------------------
+    def note_canary(self, key_id: str, ip: str, utc: str) -> None:
+        c = self.canaries.get(key_id)
+        if c is None:
+            c = self.canaries[key_id] = {"issued": [], "static": False}
+            while len(self.canaries) > 10000:
+                self.canaries.popitem(last=False)
+        if ip not in {x["ip"] for x in c["issued"]} and len(c["issued"]) < 50:
+            c["issued"].append({"ip": ip, "utc": utc})
+
+    def _canary(self, ev: dict) -> list:
+        """A call signed with a key that exists only in the decoy: whoever holds it read the decoy. Checked before
+        the service and ignore filters - nothing legitimate ever uses this key."""
+        k = ev.get("key")
+        c = self.canaries.get(k) if k else None
+        if c is None:
+            return []
+        ts = parse_ts(ev["timestamp"])
+        src = ev["src_ip"] or ev["src"] or "-"
+        ips = [x["ip"] for x in c["issued"]]
+        feats = {"canary_kind": "cloud access key", "key_id": clip(k, 40), "issued_to": ips[:10] or None,
+                 "first_issued_utc": c["issued"][0]["utc"] if ips else None,
+                 "token_transfer": bool(ips) and src not in ips}
+        given = f" - the decoy handed it to {', '.join(ips[:3])}" if ips else ""
+        return [self._finding(ev, ts, f"cloud:canary:{k}:{src}", "canary", "critical", "canary-key",
+                              f"Decoy cloud key {clip(k, 24)} used against {ev['account']} from {src} "
+                              f"({ev['action']}, {ev['outcome']}){given}",
+                              [f"This key exists only in the decoy: whoever holds it read the decoy and is now using "
+                               f"your cloud API - contain {src} and review every call made with the key",
+                               "The key is a canary with no permissions (nothing to rotate); rotate any REAL secrets "
+                               "kept where the decoy's copy sits",
+                               "If token_transfer is true, the key moved from the visitor that read the decoy to other "
+                               "infrastructure: treat both as hostile"], feats)]
+
     # ---- main entry ----------------------------------------------------------------------------------------
     def feed(self, ev: dict) -> list:
+        hit = self._canary(ev)
         if ev.get("service"):
-            return []
+            return hit
         cfg = self.logs.get(ev.get("log"), {"expected": [], "ignore": []})
         if any(p.search(ev["principal"]) for p in cfg["ignore"]):
-            return []
+            return hit
+        return hit + self._feed(ev, cfg)
+
+    def _feed(self, ev: dict, cfg: dict) -> list:
         ts = parse_ts(ev["timestamp"])
         t = ts.timestamp()
         src = ev["src_ip"] or ev["src"] or "-"
@@ -382,7 +425,8 @@ class CloudDetector:
                            for k, tr in list(self.tracks.items())[:20000]],
                 "campaigns": [[list(k), [list(x) for x in list(c["ev"])[-2000:]], c["sev"]]
                               for k, c in list(self.campaigns.items())[:20000]],
-                "once": [list(k) for k in list(self.once)[-100000:]]}
+                "once": [list(k) for k in list(self.once)[-100000:]],
+                "canaries": [[k, c["issued"]] for k, c in list(self.canaries.items())[-10000:] if not c["static"]]}
 
     def import_state(self, st: dict) -> None:
         for row in st.get("tracks", []):
@@ -397,3 +441,7 @@ class CloudDetector:
             self.campaigns[tuple(k)] = {"ev": deque(tuple(x) for x in evs), "sev": sev}
         for k in st.get("once", []):
             self.once[tuple(k)] = True
+        for k, issued in st.get("canaries", []):
+            for x in issued if isinstance(issued, list) else []:
+                if isinstance(x, dict) and x.get("ip"):
+                    self.note_canary(str(k), str(x["ip"]), str(x.get("utc", "")))

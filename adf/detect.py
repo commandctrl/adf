@@ -708,6 +708,9 @@ class Detector:
         if isinstance(slot, int) and not isinstance(slot, bool) and len(self.canary_issued) < 100000:
             # first visitor that received this canary slot (same sanitising as `adfhp canary-rules` metadata)
             self.canary_issued.setdefault((re.sub(r"[^A-Za-z0-9_.-]", "_", sensor)[:40], str(slot)), {"ip": ip, "utc": iso(ts)})
+        ck = (ev.get("detail") or {}).get("cloud_key_id") if isinstance(ev.get("detail"), dict) else None
+        if isinstance(ck, str) and re.fullmatch(r"[A-Z0-9]{16,128}", ck):
+            self.cloud.note_canary(ck, ip, iso(ts))   # the decoy handed this cloud access key to this visitor
         h = ev.get("http") if isinstance(ev.get("http"), dict) else {}
         evidence = {k: v for k, v in {"utc": iso(ts), "method": clip(h.get("method"), 10), "uri": clip(h.get("path"), 240),
                                       "status": h.get("status") if isinstance(h.get("status"), int) else None,

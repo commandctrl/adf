@@ -1249,12 +1249,12 @@ class CloudInputTests(unittest.TestCase):
 
 
 def ct(name, src="iam", sec=0, ip="203.0.113.20", err=None, ro=None, user="arn:aws:iam::111122223333:user/ci",
-       utype="IAMUser", params=None, **extra):
+       utype="IAMUser", params=None, key="AKIAEXAMPLE", **extra):
     """CloudTrail record in the documented shape (values synthetic)."""
     r = {"eventVersion": "1.08", "eventTime": (T0 + timedelta(seconds=sec)).strftime("%Y-%m-%dT%H:%M:%SZ"),
          "eventSource": f"{src}.amazonaws.com", "eventName": name, "awsRegion": "us-east-1", "sourceIPAddress": ip,
          "userAgent": "aws-cli/2.13.0", "userIdentity": {"type": utype, "arn": user, "accountId": "111122223333",
-                                                         "accessKeyId": "AKIAEXAMPLE"},
+                                                         "accessKeyId": key},
          "requestParameters": params or {}, "recipientAccountId": "111122223333", **extra}
     if err:
         r["errorCode"] = err
@@ -1462,6 +1462,36 @@ class CloudTests(unittest.TestCase):
         d2.import_state(json.loads(json.dumps(self.d.export_state())))
         ev = self.norm["aws"](json.dumps(ct("E", src="ec2", sec=5, err="AccessDenied")))
         self.assertEqual(self.cats(d2.feed_cloud(ev)), [("cloud-recon", "high", "permission-probe")])
+
+    def test_decoy_cloud_key_used_in_cloudtrail(self):
+        key = "ASIA0123456789ABCDEF"
+        self.d.feed_honeypot(hp_ev(0, RANGE_A, kind="recon-bait", sev="high", file="instance metadata credentials",
+                                   cloud_key_id=key))
+        got = self.feed("aws", ct("ListBuckets", src="s3", sec=60, ip=OTHER, key=key, err="AccessDenied",
+                                  user="arn:aws:iam::111122223333:user/decoy-canary"))
+        canary = [f for f in got if f.category == "canary"]
+        self.assertEqual((len(canary), canary[0].severity, canary[0].detections[0]["rule"]), (1, "critical", "adf:cloud:canary-key"))
+        self.assertEqual((canary[0].features["issued_to"], canary[0].features["token_transfer"], canary[0].source["ip"]),
+                         ([RANGE_A], True, OTHER))                       # handed to one visitor, used from elsewhere
+        same = [f for f in self.feed("aws", ct("GetCallerIdentity", src="sts", sec=61, ip=RANGE_A, key=key)) if f.category == "canary"]
+        self.assertFalse(same[0].features["token_transfer"])
+        self.assertEqual([f for f in self.feed("aws", ct("ListBuckets", src="s3", sec=62, ip=OTHER)) if f.category == "canary"], [])
+        d2 = Detector(self.cfg)                                          # learned keys survive a checkpoint
+        d2.import_state(json.loads(json.dumps(self.d.export_state())))
+        self.assertEqual([f.category for f in d2.feed_cloud(self.norm["aws"](json.dumps(ct("ListUsers", sec=63, ip=OTHER, key=key))))
+                          if f.category == "canary"], ["canary"])
+
+    def test_static_canary_key_and_no_silencing(self):
+        cfg = loads(TEST_CFG.replace("[policy]", '[honeypot]\ncanary_aws_key_ids = ["AKIA1111222233334444"]\n[policy]') +
+                    self.CFG.replace('account = "prod-aws"\n', 'account = "prod-aws"\nignore_principals = ["decoy"]\n'))
+        d = Detector(cfg)
+        from adf.cloudlog import CloudNormalizer
+        n = CloudNormalizer(cfg["cloud_log"][0])
+        got = d.feed_cloud(n(json.dumps(ct("ListBuckets", src="s3", ip=OTHER, key="AKIA1111222233334444",
+                                           user="arn:aws:iam::111122223333:user/decoy"))))
+        self.assertEqual([(f.category, f.features["issued_to"]) for f in got], [("canary", None)])   # ignored principal: still
+        with self.assertRaises(ConfigError):
+            loads(TEST_CFG.replace("[policy]", '[honeypot]\ncanary_aws_key_ids = ["not a key"]\n[policy]'))
 
     def test_cloud_log_config_validated(self):
         base = TEST_CFG + '[[cloud_log]]\nname = "c"\npath = "/x"\n'

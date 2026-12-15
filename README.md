@@ -38,7 +38,7 @@ severity, add actions or send anything itself.
 | `exploit-success` | Response-side rules: `/etc/passwd` in a body, `uid=…gid=` command output, a null-byte request answered with a non-HTML 200, and (test-range rules) login bypass and SQL row dumps | measured |
 | `vuln-confirmed` | SQL error strings leaked in responses | measured |
 | `ioc-match` | Your own IOC rules (`rules/local-iocs.rules.example`) | measured |
-| `canary` | A credential that exists only in adf-honeypot's decoy, seen in traffic to any of your hosts (rules from `adfhp canary-rules`); names the visitor that read the decoy | measured |
+| `canary` | A credential that exists only in adf-honeypot's decoy, seen in traffic to any of your hosts (rules from `adfhp canary-rules`), or a decoy cloud access key used in CloudTrail (learned from the decoy's events, or listed in `[honeypot] canary_aws_key_ids`); names the visitor that read the decoy | measured |
 | `deception` | adf-honeypot events: decoy secrets read, honeytokens used, fake exploits, LLM breadcrumbs followed | measured / inferred |
 | `aof-campaign` | Episodes of activity separated by pauses ("think time"), several tools (user agents or TLS fingerprints), repeated attack signals; a single-tool variant catches one tool driven in many episodes. High or critical adf-honeypot events by the same source count as attack episodes, so an agent that attacks the decoy and only probes your applications is still caught. Every campaign carries a 0-1 `confidence` and its parts | **inferred** |
 | `auth-abuse` | Login and token endpoints: credential guessing, password spraying (usernames read from request bodies), one account failing from many sources, a success after failures | measured |
@@ -99,6 +99,13 @@ Calls the provider makes itself (AWS service principals and internal callers, Ku
 kube-system controllers, GCP system events) never count. Workload service accounts do: a stolen pod token is how an
 intruder moves on. Set `expected_sources` to the networks your people and automation call from, and any principal
 used from elsewhere alerts once; `ignore_principals` silences scanners and CI roles you run.
+
+**Decoy cloud keys.** adf-honeypot's instance-metadata and Terraform-state lures hand out an AWS key, and their events
+carry its key ID. ADF learns those IDs (or takes them from `[honeypot] canary_aws_key_ids`), and any CloudTrail call
+signed with one raises `canary` (critical), whatever the outcome and whoever the principal: it names the visitor the
+decoy gave the key to and whether the key came back from another address. Neither `ignore_principals` nor the
+service-call filter can silence it. It works only with a real key (no permissions) in an account whose CloudTrail ADF
+reads; the decoy's inert per-visitor values never reach CloudTrail.
 
 ## Operations
 

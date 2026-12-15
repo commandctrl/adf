@@ -112,6 +112,9 @@ def normalize(cfg: dict) -> dict:
         if al.get("asset") not in assets:
             raise ConfigError(f"[[access_log]] {al['name']}: asset must name an [[asset]]")
         _check_access_log(al, assets)
+    keys = cfg["honeypot"].get("canary_aws_key_ids", [])
+    if not isinstance(keys, list) or any(not isinstance(k, str) or not re.fullmatch(r"[A-Z0-9]{16,128}", k) for k in keys):
+        raise ConfigError("[honeypot] canary_aws_key_ids: a list of access key IDs (upper-case letters and digits)")
     seen = set()
     for cl in cfg.get("cloud_log", []):
         if not cl.get("name") or not cl.get("path"):

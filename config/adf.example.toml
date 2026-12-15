@@ -114,6 +114,9 @@ label = "authorised-scanner-range"
 [honeypot]
 events_path = ""                 # e.g. "/var/lib/adf-honeypot/events.jsonl"
 start_at = "end"
+# Decoy cloud keys: the honeypot's events already name the AWS key IDs it hands out; list here any canary key ID you
+# planted elsewhere. A CloudTrail call ([[cloud_log]]) signed with one raises "canary" (critical).
+# canary_aws_key_ids = ["AKIA..."]
 
 [policy]
 min_severity = "low"            # findings below this are audited, not sent
