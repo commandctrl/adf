@@ -171,8 +171,8 @@ def _alb(line: str) -> dict | None:
         host, target = norm_host(authority), "/" + path
     if not host and len(f) > 18 and f[18] != "-":
         host = norm_host(f[18])                      # TLS SNI
-    out = {"ts": f[1], "src": f[3], "status": f[8], "method": req[0] if req else "", "uri": target, "ua": f[13],
-           "bytes": f[11], "host": host}
+    out = {"ts": f[1], "src": f[3], "status": f[8], "method": req[0] if req else "", "uri": target,
+           "ua": "" if f[13] == "-" else f[13], "bytes": f[11], "host": host}     # "-" = no user agent
     actions = f[22].split(",") if len(f) > 22 and f[22] != "-" else []
     if actions and actions[-1] == "waf":             # waf as the final action: AWS WAF rejected the request
         out["waf"] = {"action": "BLOCK", "rule": "waf-reject",

@@ -1122,6 +1122,7 @@ class CloudInputTests(unittest.TestCase):
         self.assertEqual(n(alb_line(host="v2.shop.example.org"))["adf_asset"], "shop")       # wildcard: subdomains
         self.assertEqual(n(alb_line(host="notshop.example.org"))["adf_asset"], "app-a")      # not a subdomain: default
         self.assertEqual(n(alb_line(host="app.example.org"))["adf_asset"], "app-a")          # unmapped host: default
+        self.assertNotIn("http_user_agent", n(alb_line(ua="-"))["http"])                     # ALB writes "-" for none
         d = Detector(loads(TEST_CFG + self.SHARED))
         f = d.feed(rej[1])[0]
         self.assertEqual((f.asset["name"], f.category, f.detections[0]["rule"], f.features["waf_action"]),
