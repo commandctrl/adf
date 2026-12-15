@@ -35,9 +35,12 @@ label = "authorised-scanner-range"
 # Each line becomes an HTTP record: fingerprints, recon, campaigns and auth abuse apply; Suricata's signature rules
 # (attempt / success) do not. A WAF verdict that blocked, challenged or counted a request becomes an attack-attempt
 # finding (severity `waf_severity`, default medium) that also counts toward campaigns.
-#   format     nginx-json | envoy-json | alb | aws-waf | cloudflare-firewall | json (with `fields`)
+#   format     nginx-json | envoy-json | alb | aws-waf | cloudflare-firewall | modsecurity | json (with `fields`)
 #   path       one file, or a glob ("*", "?", "[...]", "**" recurses): every matching file is followed, rotated
-#              files are continued by inode, and *.gz files are read once (max_gz_mb decompressed, default 1024)
+#              files are continued by inode, *.gz files are read once (max_gz_mb decompressed, default 1024), and a
+#              compressed or copied rotation of a file already read is continued, not read again (access.log* is fine)
+# Read access: nginx / ModSecurity logs are group adm on Debian and Ubuntu (systemd: SupplementaryGroups=adm);
+# Docker's json-file logs are root-only.
 #   wrap       none | cri (Kubernetes / containerd container logs) | docker (json-file driver); streams = ["stdout"]
 #              keeps only the access log when errors go to stderr
 #   hosts      request host -> [[asset]] name ("*.example.org" = subdomains); other hosts go to `asset`
@@ -72,6 +75,13 @@ label = "authorised-scanner-range"
 # name = "waf"                             # only the verdicts
 # path = "/var/lib/adf/waf/**/*"
 # format = "aws-waf"
+# asset = "web-app"
+# alerts_only = true
+#
+# [[access_log]]                           # nginx + ModSecurity v3 (SecAuditLogFormat JSON, SecAuditLogType Serial):
+# name = "modsec"                          # only the verdicts, next to the nginx access log above. Run the WAF host
+# path = "/var/log/nginx/modsec_audit.json*"   # in UTC: ModSecurity's time_stamp has no zone
+# format = "modsecurity"
 # asset = "web-app"
 # alerts_only = true
 

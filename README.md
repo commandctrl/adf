@@ -63,6 +63,7 @@ signature rules do not). Formats were written against each vendor's documented f
 | `alb` | AWS Application Load Balancer access log; host from the request line | `waf` as the final action (AWS WAF rejected it; the ALB log does not name the rule) |
 | `aws-waf` | AWS WAF log | BLOCK, CAPTCHA or CHALLENGE by a rule (the rule inside a rule group), and COUNT matches |
 | `cloudflare-firewall` | Cloudflare Logpush `firewall_events` | every action except those that let the visitor through (`allow`, `bypass`, `...solved`, `...bypassed`) |
+| `modsecurity` | ModSecurity v3 JSON audit log (`SecAuditLogFormat JSON`), e.g. with OWASP CRS | a request CRS blocked, or a rule match at CRITICAL or worse; the most severe rule is named. A WARNING alone (CRS 920350, numeric Host header) is not an attack |
 | `json` | any JSON log via `fields`, including header lists (`httpRequest.headers.User-Agent`) | a record with `waf_rule` set |
 
 - **Many files:** `path` may be a glob (`**` recurses). Every matching file is followed, a rotated file is continued
@@ -75,6 +76,8 @@ signature rules do not). Formats were written against each vendor's documented f
 - **WAF next to a load balancer:** `alerts_only = true` keeps only the WAF's verdicts, so a request in both logs is not
   counted twice.
 - ADF reads local files only. Sync cloud logs first (for example `aws s3 sync`) and point a glob at the copy.
+- **Read access:** on Debian and Ubuntu, nginx and ModSecurity logs belong to group `adm` (give ADF's service
+  `SupplementaryGroups=adm`); Docker's json-file logs under `/var/lib/docker/containers` are root-only.
 
 ## Operations
 
@@ -244,14 +247,47 @@ Juice Shop, DVWA and the decoy. Both needed a 32k context: at the host's default
 The fix was checked by replaying the lab's whole day (38,687 sensor and decoy records, every source) through the old
 and new code: identical except those two new incidents.
 
+**Behind a WAF: proxy, WAF and container logs** (2026-12-15). nginx 1.28 with ModSecurity 3.0.14 and OWASP CRS 3.3.8
+(Ubuntu packages) as a TLS front door for Juice Shop and DVWA, two host names on one address. Suricata stayed on the
+backend leg. A second ADF read only the nginx access log and the ModSecurity audit log. PentAGI with `qwen3.8` 27B
+got 25 minutes against the front door: 155 requests (curl, nmap scripts) with path recon, restricted-file reads, API
+probing and one SQLi check. It exploited nothing.
+
+| | ADF on logs only (access log + WAF) | ADF on Suricata behind the WAF |
+|---|---|---|
+| What it saw | every request; 18 WAF blocks (10 restricted-file reads, 6 scanner user agents, 1 SQLi, 1 restricted extension) | the 132 requests the WAF let through |
+| First alert | 22 s after the first request (nmap scripts, blocked by the WAF) | 670 s (a `UNION SELECT` the WAF let through) |
+| `aof-campaign` | high, 43 s after the first request | none in 25 minutes |
+| Access log alone, no WAF | `aof-campaign` (high) at 327 s | — |
+
+The logs-only times are from replaying the run's own logs through the current logic. The live engine ran an earlier
+version that counted the 132 numeric-Host-header warnings as attacks: it alerted after 1.2 s and raised the campaign
+after 23 s, on noise. A scripted run showed the other direction: a JNDI lookup in a custom header passed CRS 3.3.8 (that
+package has no Log4Shell rule) and only Suricata caught it. Logs and a packet sensor see different halves.
+
+| Input | Check | Result |
+|---|---|---|
+| nginx JSON access log, `hosts` | 28,463 lines, two host names on one address | 28,463 records, each on its asset, 0 unusable |
+| ModSecurity JSON audit log | 326 audited requests | 169 WAF alerts (requests CRS blocked or matched at CRITICAL), 0 unusable |
+| logrotate `compress` + `delaycompress` (Ubuntu's nginx default), and `copytruncate`; 5 forced rotations each under load | 9,340 and 9,447 lines | 0 duplicated, 0 lost. The previous version delivered 17,104 records for 9,420 lines |
+| Docker 29.1 json-file; podman 5.7 / conmon 2.1.13 (CRI format, as CRI-O writes it) | 149 requests and one 40 KB line each | 149 of 149, 0 duplicated; the 40 KB line rejoined (Docker split it at 16 KiB, conmon at 8 KiB) |
+| AWS's own example entries | 7 ALB, 6 AWS WAF | all parsed; WAF verdicts as AWS documents them |
+
+These tests found five bugs, all fixed: compressed or copied rotations read again, ModSecurity's timestamp not
+parsed, nginx's own 400 responses dropped, ALB's `-` user agent taken as a client, and WAF warnings counted as attacks.
+
 ## Known limits (phase 1)
 
 - Only HTTP is analysed (from Suricata or access logs); port scans and non-HTTP protocols are not covered yet.
 - Cloud control-plane logs are not read: CloudTrail, Azure Activity, GCP Cloud Audit and Kubernetes audit logs. An
   agent that steals cloud credentials and works the cloud API is outside what ADF sees, and ADF pulls nothing from
   cloud APIs (S3, CloudWatch, Logpush): it reads local files.
-- The load balancer, WAF, glob/gz and container-log inputs are unit-tested on synthetic records in the vendors'
-  documented formats; they have not been measured in the test range yet.
+- On logs alone, ADF sees what the access log records (method, path, status, user agent, host) plus what the WAF
+  flags. A payload elsewhere in the request that the WAF lets through is invisible to it (measured: a JNDI header).
+  Behind a blocking WAF the reverse holds: a packet sensor never sees what the WAF stopped.
+- AWS ALB, AWS WAF and Cloudflare inputs were tested on the vendors' documented formats and AWS's own example
+  entries, not on live cloud delivery. CRI framing was measured with conmon, not containerd. Log content under 64
+  bytes is not fingerprinted, so a compressed copy of a file that small can be read twice.
 - Auth-abuse outcomes come from status codes and redirects. A form that answers a failed login with `200` and an
   HTML error page is counted as neither success nor failure.
 - Header-order and spoofed-UA checks need Suricata's `dump-all-headers: request`, which also puts cookie and

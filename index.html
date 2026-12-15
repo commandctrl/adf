@@ -138,7 +138,7 @@
               <tr><td class="v warn">auth-abuse</td><td>Credential guessing, password spraying (usernames read from login bodies), one account failing from many sources, a success after failures</td><td>measured</td></tr>
               <tr><td class="v warn">sensor-health</td><td>The sensor went silent: a dead or blind sensor otherwise looks exactly like a quiet network</td><td>measured</td></tr>
               <tr><td class="v warn">vuln-confirmed</td><td>SQL error strings leaked in responses</td><td>measured</td></tr>
-              <tr><td class="v warn">attack-attempt</td><td>SQLi, XSS, traversal, null byte, command injection, JNDI, template injection in requests; requests a WAF blocked, challenged or counted (AWS WAF, Cloudflare, an ALB's WAF rejection, any mapped JSON log)</td><td>measured</td></tr>
+              <tr><td class="v warn">attack-attempt</td><td>SQLi, XSS, traversal, null byte, command injection, JNDI, template injection in requests; requests a WAF blocked, challenged or counted (ModSecurity, AWS WAF, Cloudflare, an ALB's WAF rejection, any mapped JSON log)</td><td>measured</td></tr>
               <tr><td class="v good">recon</td><td>Many requests to many distinct paths in a short window</td><td>measured</td></tr>
               <tr><td class="v good">tool-fingerprint</td><td>sqlmap, nikto, nuclei, gobuster, ffuf, nmap NSE and scripted clients; a browser user agent without browser headers</td><td>measured</td></tr>
             </tbody>
@@ -185,6 +185,25 @@
         <div class="note">
           <h3>The gap, closed</h3>
           <p>A source that attacks the decoy and only probes your applications now raises the campaign alert too: its high and critical decoy events count as attack episodes, as long as its stop-start tempo shows on the real applications. Replaying the whole lab day through old and new code changed nothing except two new campaign alerts, both for this run.</p>
+        </div>
+      </section>
+
+      <section id="waf" aria-labelledby="waf-h">
+        <h2 id="waf-h">Behind a WAF</h2>
+        <p class="section-lead">nginx with ModSecurity and OWASP CRS as a TLS front door for both apps, Suricata on the backend leg, and a second ADF reading only the nginx and ModSecurity logs. PentAGI with qwen3.8 27B, 25 minutes, 155 requests, nothing exploited.</p>
+        <div class="table-wrap">
+          <table>
+            <thead><tr><th>ADF on</th><th>What it saw</th><th>Campaign</th></tr></thead>
+            <tbody>
+              <tr><td>Access log + WAF log</td><td>Every request; 18 WAF blocks (restricted files, scanner user agents, SQLi)</td><td class="v good">High, 43 s after the first request</td></tr>
+              <tr><td>Access log only</td><td>Every request, no verdicts</td><td class="v warn">High, at 327 s</td></tr>
+              <tr><td>Suricata behind the WAF</td><td>The 132 requests the WAF let through; one UNION SELECT at 670 s</td><td class="v bad">None in 25 minutes</td></tr>
+            </tbody>
+          </table>
+        </div>
+        <div class="note">
+          <h3>Five bugs found by testing on real logs</h3>
+          <p>Compressed and copied log rotations read twice (17,104 records for 9,420 lines, now 0 duplicated in two logrotate modes), ModSecurity's timestamp not parsed, nginx's own 400 responses dropped, ALB's empty user agent taken as a client, and WAF warnings counted as attacks. All fixed; the full numbers are in the README.</p>
         </div>
       </section>
 
@@ -243,7 +262,8 @@ docker compose -f docker/compose.yml --profile sensor up -d</code></pre>
         <h2 id="limits-h">Limits</h2>
         <ul class="clean">
           <li><strong>HTTP only, for now.</strong> Port scans of the host and non-HTTP protocols are not analysed yet.</li>
-          <li><strong>No cloud control plane.</strong> CloudTrail, Azure Activity, GCP Cloud Audit and Kubernetes audit logs are not read, so an agent working the cloud API with stolen credentials is out of view. Load balancer, WAF and container logs are read from local files (ADF pulls nothing from cloud APIs) and are unit-tested, not yet measured in the test range.</li>
+          <li><strong>No cloud control plane.</strong> CloudTrail, Azure Activity, GCP Cloud Audit and Kubernetes audit logs are not read, so an agent working the cloud API with stolen credentials is out of view. Load balancer, WAF and container logs are read from local files (ADF pulls nothing from cloud APIs). AWS and Cloudflare formats are tested on documented and example entries, not live cloud delivery.</li>
+          <li><strong>Logs and packets see different halves.</strong> On logs alone ADF sees the access log plus what the WAF flags: a JNDI header the WAF let through was caught only by Suricata. Behind a blocking WAF, Suricata never sees what the WAF stopped.</li>
           <li><strong>Campaign detection is a heuristic.</strong> A human pentester with several tools can trigger it; that is why it is labelled inferred.</li>
           <li><strong>Attempts are context.</strong> Request-side rules say something was tried. Page on exploit-success, deception and campaign.</li>
           <li><strong>No response actions yet.</strong> Automated containment is a later phase, gated on measured false-positive rates.</li>
